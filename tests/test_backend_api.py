@@ -411,16 +411,134 @@ def webots(realistic=True):
 
 def test_webots_honours_speed_and_caps_at_motor_maximum():
     sim = webots()
-    sim.set_joints({"elbow_left": 0.5, "wrist_left": 0.5}, unit="rad", async_=True, speed=90)
+    sim.set_joints({"elbow_left": 2.5, "wrist_left": 2.5}, unit="rad", async_=True, speed=90)
+    for _ in range(60):                       # the sensors stay put: far from the target
+        sim.step()
     assert sim._motors["elbow_left"].velocity == pytest.approx(math.radians(90))
     assert sim._motors["wrist_left"].velocity == pytest.approx(1.0)
 
 
 def test_webots_default_speed_matches_the_real_robot():
     sim = webots()
-    sim.set_joint(Joint.ELBOW_LEFT, 0.5, unit="rad", async_=True)
+    sim.set_joint(Joint.ELBOW_LEFT, 2.5, unit="rad", async_=True)
+    for _ in range(60):
+        sim.step()
     assert sim._motors["elbow_left"].velocity == pytest.approx(math.radians(150))
     assert WebotsBackend.DEFAULT_SPEED == RealRobotBackend.DEFAULT_SPEED
+    assert WebotsBackend.DEFAULT_ACCELERATION == RealRobotBackend.DEFAULT_MOTION_ACCELERATION / 100
+    assert WebotsBackend.DEFAULT_DECELERATION == RealRobotBackend.DEFAULT_MOTION_DECELERATION / 100
+
+
+class MovingMotor(FakeMotor):
+    """Webots' position control: towards the target at min(P * error, limit)."""
+
+    P = 10.0
+
+    def __init__(self, vmax=20.0, lo=-3.0, hi=3.0):
+        super().__init__(vmax)
+        self.lo, self.hi = lo, hi
+        self.target = 0.0
+        self.velocity = vmax
+        self.trace = []
+
+    def getMinPosition(self):
+        return self.lo
+
+    def getMaxPosition(self):
+        return self.hi
+
+    def advance(self, dt):
+        err = self.target - self.sensor.value
+        speed = min(self.P * abs(err), self.velocity)
+        self.sensor.value += math.copysign(min(speed * dt, abs(err)), err)
+        self.trace.append(self.sensor.value)
+
+
+class MovingWebotsRobot(FakeWebotsRobot):
+    def __init__(self, motors):
+        super().__init__()
+        self.motors = motors
+        self.time = 0.0
+
+    def step(self, ms):
+        for m in self.motors:
+            m.advance(ms / 1000.0)
+        self.time += ms / 1000.0
+        return super().step(ms)
+
+
+def moving_webots(**motors):
+    sim = WebotsBackend(stop_button=False, estop_keys=False)
+    sim._timestep = 32
+    sim._motors = motors or {"turn_head_motor": MovingMotor(lo=-math.pi / 2, hi=math.pi / 2)}
+    sim._robot = MovingWebotsRobot(list(sim._motors.values()))
+    return sim
+
+
+def test_webots_head_stops_at_the_target_without_overshooting():
+    sim = moving_webots()
+    head = sim._motors["turn_head_motor"]
+    assert sim.set_joint(Joint.TURN_HEAD, 0.0)
+    for goal in [40.0, 50.0, 60.0, 100.0, 40.0]:
+        head.trace = []
+        first = head.sensor.value
+        assert sim.set_joint(Joint.TURN_HEAD, goal)            # blocking
+        here = sim.get_joint(Joint.TURN_HEAD, timeout=0)
+        assert here == pytest.approx(goal, abs=2.0)            # arrived when it says so
+        # Never beyond the goal. (A blocking move counts as arrived within
+        # the 2 % tolerance, as on the robot, so the next one may start while
+        # the head still creeps on and brakes that first.)
+        goal_rad = sim._percent_to_radians("turn_head_motor", goal)
+        if goal_rad > first:
+            assert max(head.trace) <= goal_rad + 1e-9
+        else:
+            assert min(head.trace) >= goal_rad - 1e-9
+
+
+def test_webots_move_takes_as_long_as_on_the_robot():
+    # 0 % -> 40 % of the head is 72 deg: at 150 deg/s^2 up and down the
+    # servo never reaches 150 deg/s, the triangle takes 2 * sqrt(72 / 150) s.
+    sim = moving_webots()
+    sim.set_joint(Joint.TURN_HEAD, 0.0)
+    t0 = sim._robot.time
+    sim.set_joint(Joint.TURN_HEAD, 40.0)
+    assert sim._robot.time - t0 == pytest.approx(2 * math.sqrt(72 / 150), abs=0.25)
+    # and the speed never exceeds what the robot allows
+    trace = sim._motors["turn_head_motor"].trace
+    fastest = max(abs(b - a) for a, b in zip(trace, trace[1:])) / 0.032
+    assert math.degrees(fastest) <= 150 + 1e-6
+
+
+def test_webots_target_moved_closer_is_passed_and_approached_again():
+    # A control loop sends a new target the joint cannot stop for in time:
+    # like the servo it brakes with its deceleration, passes it, comes back.
+    sim = moving_webots()
+    head = sim._motors["turn_head_motor"]
+    sim.set_joint(Joint.TURN_HEAD, 0.0)
+    sim.set_joint(Joint.TURN_HEAD, 100.0, async_=True)
+    for _ in range(35):                       # ~1.1 s: at full speed, mid-way
+        sim.step()
+    here = sim.get_joint(Joint.TURN_HEAD, timeout=0)
+    assert 30.0 < here < 80.0
+    assert sim.set_joint(Joint.TURN_HEAD, here)              # blocking: waits until back
+    assert sim.get_joint(Joint.TURN_HEAD, timeout=0) == pytest.approx(here, abs=2.0)
+    assert max(head.trace) > sim._percent_to_radians("turn_head_motor", here)   # it did pass
+
+
+def test_webots_timeouts_count_simulated_time():
+    # A slow laptop: every step takes long in real time. The blocking move
+    # must still wait for the joint instead of giving up after 3 wall seconds.
+    sim = moving_webots()
+    real_step = sim._robot.step
+
+    def slow_step(ms):
+        time.sleep(0.004)
+        return real_step(ms)
+
+    sim._robot.step = slow_step
+    sim.set_joint(Joint.TURN_HEAD, 0.0)
+    assert sim.set_joint(Joint.TURN_HEAD, 100.0, timeout=0.5) is False   # 0.5 s simulated
+    assert sim.set_joint(Joint.TURN_HEAD, 100.0)
 
 
 def test_webots_can_keep_the_old_instant_motors():

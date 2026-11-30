@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.1 (2026-11-30)
+
+### Webots: the simulated servos brake like the real ones
+
+- **No more overshoot.** With `realistic_motion` (the default) the joints
+  used Webots' `Motor.setAcceleration`, whose position controller does not
+  brake in time: a head move from 0 % to 40 % reached 67 %, swung back to
+  26 % and settled after about 3 s, and a move to 100 % went past the
+  joint limit. pib3 now runs the servo bricklet's trapezoid itself (150 deg/s,
+  150 deg/s² up, 150 deg/s² down, per basic time step, against the joint's
+  sensor), and the joint stops at its target. A target that moves closer
+  than the joint can stop is passed and approached again, as on the robot.
+- **Blocking moves return when the joint has arrived.** `set_joint(...,
+  async_=False)` returned `True` while the joint passed the target on its way
+  out; readings right after it were wrong (in the course's week-2 table
+  30.4° instead of −18°).
+- **Timeouts count simulated time** in `set_joint`, `get_joint` and
+  `get_joints`. A laptop that simulates slower than real time used to give
+  up while the joint was still moving.
+- Control loops tuned in the simulator change: the head-follow loop of the
+  course settles up to K ≈ 62 (before: overshoot from K = 45, endless
+  swinging from 90) and runs away from about K = 400.
+
 ## 0.3.0 (2026-10-28)
 
 ### Python 3.11 to 3.14 (breaking for 3.10)

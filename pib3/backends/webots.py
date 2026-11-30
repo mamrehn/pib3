@@ -3,7 +3,6 @@
 import logging
 import math
 import threading
-import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import numpy as np
@@ -13,6 +12,27 @@ logger = logging.getLogger(__name__)
 from .base import RobotBackend
 from .hints import hint
 from ..safety import describe_keys
+
+
+class _Ramp:
+    """Motion state of one simulated joint: where it goes, how fast it moves.
+
+    The servo bricklet on the robot runs a trapezoid: it speeds up with the
+    acceleration, holds the velocity, and brakes with the deceleration so
+    that it stops *at* the target. Webots' own ``Motor.setAcceleration``
+    only limits speeding up and braking alike, but its position controller
+    does not know when to start braking: the joint arrives at full speed and
+    overshoots by tens of degrees. So the profile runs here, one basic time
+    step at a time, and Webots only follows it (see ``WebotsBackend._ramp_step``).
+    """
+
+    __slots__ = ("target", "vel", "vmax", "past")
+
+    def __init__(self, target: float, vmax: float):
+        self.target = target   # Webots-relative radians
+        self.vel = 0.0         # signed rad/s the joint is allowed this step
+        self.vmax = vmax       # rad/s for this move
+        self.past = False      # braking through the target (it moved closer mid-motion)
 
 
 # Mapping from trajectory joint names to Webots motor device names
@@ -86,11 +106,18 @@ class WebotsBackend(RobotBackend):
     how long to wait (default: 5.0 seconds).
 
     By default the simulated motors move like the real ones: at most
-    150 deg/s, ramped with 150 deg/s^2 (the servo bricklet settings pib3 uses
-    on the robot), and ``speed=`` is honoured. The proto's own motors would
-    otherwise turn at 20 rad/s (about 1150 deg/s) with no ramp, so code
-    tuned in the simulator ran about eight times faster than on the robot.
-    Pass ``realistic_motion=False`` for the old, instant behaviour.
+    150 deg/s, speeding up with 150 deg/s^2 and braking with 150 deg/s^2 so
+    that they stop at the target without overshooting (the servo bricklet
+    settings pib3 uses on the robot), and ``speed=`` is honoured. A blocking
+    command returns once the joint has arrived, as on the robot. The proto's
+    own motors would otherwise turn at 20 rad/s (about 1150 deg/s) with no
+    ramp, so code tuned in the simulator ran about eight times faster than
+    on the robot. Pass ``realistic_motion=False`` for the old, instant
+    behaviour.
+
+    Timeouts (``set_joint``, ``get_joint``) count simulated time: a laptop
+    that simulates slower than real time waits longer, but never gives up
+    before the joint had the time it needs.
 
     Example:
         # In your Webots controller file:
@@ -110,6 +137,7 @@ class WebotsBackend(RobotBackend):
     #: (RealRobotBackend.DEFAULT_MOTION_VELOCITY / _ACCELERATION).
     DEFAULT_SPEED = 150.0          # deg/s
     DEFAULT_ACCELERATION = 150.0   # deg/s^2
+    DEFAULT_DECELERATION = 150.0   # deg/s^2
 
     #: The emergency stop works in the simulator too, so it can be practised
     #: before the real arm. Keys come from Webots' own keyboard device, which
@@ -160,6 +188,9 @@ class WebotsBackend(RobotBackend):
         if not realistic_motion:
             self._default_speed = None
             self.DEFAULT_ACCELERATION = None
+            self.DEFAULT_DECELERATION = None
+        # One motion profile per joint that was commanded (realistic_motion).
+        self._ramps: Dict[str, _Ramp] = {}
         self._estop_keys_setting = estop_keys
         self._estop_button_setting = stop_button
         # Webots' controller API is not thread-safe: a stop from the key
@@ -349,14 +380,10 @@ class WebotsBackend(RobotBackend):
         # the joints are now at 0 rad and positions become absolute).
         self._reset_to_zero()
 
-        if self.realistic_motion:
-            accel = math.radians(self.DEFAULT_ACCELERATION)
-            for motor in self._all_motors():
-                try:
-                    motor.setAcceleration(accel)
-                except Exception as exc:  # very old Webots builds
-                    logger.debug("setAcceleration unavailable: %s", exc)
-                    break
+        # realistic_motion needs nothing from Webots here: the ramp runs in
+        # _ramp_step. Motor.setAcceleration is deliberately NOT used - it
+        # makes the joint overshoot its target (see _Ramp).
+        self._ramps = {}
 
         self._activate_safety()
 
@@ -374,6 +401,141 @@ class WebotsBackend(RobotBackend):
             motor.setVelocity(value)
             self._velocity_set[id(motor)] = value
 
+    # --- realistic motion: the servo's trapezoid, one time step at a time ---
+
+    #: Below this distance (rad) a resting joint counts as arrived; 0.1 deg.
+    RAMP_ARRIVED_RAD = math.radians(0.1)
+
+    def _joint_motors(self, name: str):
+        """The motor of a joint, and the coupled proximal finger motor."""
+        yield self._motors[name]
+        if name in self._proximal_motors:
+            yield self._proximal_motors[name]
+
+    @staticmethod
+    def _clamp_to_motor(motor, value: float) -> float:
+        lo, hi = motor.getMinPosition(), motor.getMaxPosition()
+        return min(max(value, lo), hi) if lo != hi else value
+
+    def _ramp_to(self, name: str, webots_pos: float, speed_deg_s: Optional[float]) -> None:
+        """Give a joint a new target; the ramp moves it there step by step."""
+        motor = self._motors[name]
+        target = self._clamp_to_motor(motor, webots_pos)
+        if abs(target - webots_pos) > self.POSITION_EPSILON_RAD:
+            logger.warning(
+                "Target %.4f rad for %s is outside [%.4f, %.4f]; clamped to %.4f.",
+                webots_pos, name, motor.getMinPosition(), motor.getMaxPosition(), target)
+        speed = speed_deg_s if speed_deg_s else self.DEFAULT_SPEED
+        vmax = math.radians(speed)
+        motor_max = motor.getMaxVelocity()
+        if motor_max and motor_max > 0:
+            vmax = min(vmax, motor_max)
+        ramp = self._ramps.get(name)
+        if ramp is None:
+            self._ramps[name] = ramp = _Ramp(target, vmax)
+        ramp.target, ramp.vmax = target, vmax
+        self._ramp_output(name, ramp, self._sensor_value(name))
+
+    def _sensor_value(self, name: str) -> Optional[float]:
+        sensor = self._motors[name].getPositionSensor()
+        return None if sensor is None else sensor.getValue()
+
+    def _ramp_step(self, dt: float) -> None:
+        """Advance every joint's profile by ``dt`` seconds of simulated time.
+
+        The velocity a joint may have is ``min(vmax, sqrt(2 * dec * distance))``
+        - exactly what lets it brake to a stop at the target - and it changes
+        by at most ``acc * dt`` (faster) or ``dec * dt`` (slower) per step. The
+        distance is measured with the joint's own sensor, so a joint that
+        lags (a heavy arm against gravity) never runs ahead of its profile.
+        A target that moves closer than the joint can stop (a control loop
+        sending new targets) is passed and approached again, as the servo
+        bricklet does; the profile never brakes harder than ``dec``.
+        """
+        if not self._ramps:
+            return
+        acc = math.radians(self.DEFAULT_ACCELERATION or self.DEFAULT_SPEED)
+        dec = math.radians(self.DEFAULT_DECELERATION or self.DEFAULT_ACCELERATION
+                           or self.DEFAULT_SPEED)
+        for name, ramp in self._ramps.items():
+            here = self._sensor_value(name)
+            if here is None:
+                continue
+            d = ramp.target - here
+            v = ramp.vel
+            stop_dist = v * v / (2.0 * dec)
+            moving_away = v != 0.0 and (d == 0.0 or (v > 0) != (d > 0))
+            # One step of slack: on the braking curve stop_dist == |d|.
+            too_fast = stop_dist > abs(d) + abs(v) * dt
+            if v != 0.0 and (moving_away or too_fast) and abs(d) > self.RAMP_ARRIVED_RAD:
+                # Brake through the target, then come back.
+                ramp.past = True
+                mag = max(0.0, abs(v) - dec * dt)
+                ramp.vel = math.copysign(mag, v)
+            else:
+                ramp.past = False
+                # The fastest speed this step from which braking by dec per
+                # step still stops in time: v * dt + v^2 / (2 dec) <= |d|.
+                # (The continuous sqrt(2 dec |d|) runs one step too fast.)
+                brake = dec * dt
+                want = min(ramp.vmax, math.sqrt(brake * brake + 2.0 * dec * abs(d)) - brake)
+                if abs(v) <= want:
+                    mag = min(want, abs(v) + acc * dt)
+                else:   # slower move requested (speed=), brake to it
+                    mag = max(want, abs(v) - dec * dt)
+                ramp.vel = math.copysign(mag, d) if d != 0.0 else 0.0
+            self._ramp_output(name, ramp, here)
+
+    def _ramp_output(self, name: str, ramp: _Ramp, here: Optional[float]) -> None:
+        """Hand the profile to Webots for the coming step.
+
+        Webots' position control drives a motor towards ``setPosition`` at
+        ``min(P * error, setVelocity)``. With the target as position and the
+        profile's speed as limit the motor runs the profile and settles on
+        the target from one side, without passing it. While braking through
+        a target the position is the point where the joint will stand still.
+        """
+        if ramp.past and here is not None:
+            dec = math.radians(self.DEFAULT_DECELERATION or self.DEFAULT_SPEED)
+            setpoint = here + math.copysign(ramp.vel * ramp.vel / (2.0 * dec), ramp.vel)
+        else:
+            setpoint = ramp.target
+        # Resting on the target, the limit is the move's speed: a joint that
+        # lags behind still gets there. Moving, it is the profile's speed.
+        limit = abs(ramp.vel) if ramp.vel != 0.0 else ramp.vmax
+        limit = max(limit, 1e-6)    # setVelocity(0) would stop the motor for good
+        for motor in self._joint_motors(name):
+            motor.setPosition(self._clamp_to_motor(motor, setpoint))
+            if self._velocity_set.get(id(motor)) != limit:
+                motor.setVelocity(limit)
+                self._velocity_set[id(motor)] = limit
+
+    def _ramp_arrived(self, name: str) -> bool:
+        """The joint's profile is done: not braking through its target."""
+        ramp = self._ramps.get(name)
+        return ramp is None or not ramp.past
+
+    def _step_sim(self, duration_ms: Optional[int] = None) -> int:
+        """``Robot.step`` that keeps the motion profiles running.
+
+        Longer durations are split into basic time steps, because the profile
+        has to see every one of them. Returns -1 when Webots ends the
+        controller, like ``Robot.step``.
+        """
+        ts = int(self._timestep)
+        ms = ts if duration_ms is None else int(duration_ms)
+        if not self.realistic_motion or not self._ramps:
+            return self._robot.step(ms)
+        for _ in range(max(1, round(ms / ts))):
+            self._ramp_step(ts / 1000.0)
+            if self._robot.step(ts) == -1:
+                return -1
+        return 0
+
+    def _steps_for(self, seconds: float) -> int:
+        """Number of basic time steps in ``seconds`` of simulated time."""
+        return max(1, int(math.ceil(seconds * 1000.0 / self._timestep)))
+
     def _halt_motion(self) -> None:
         """Freeze every motor at its current sensor position."""
         if self._robot is None:
@@ -382,14 +544,19 @@ class WebotsBackend(RobotBackend):
             self._pending_halt = True
             return
         self._pending_halt = False
+        # The stop freezes at once, as on the robot: no profile, no braking.
+        ramping, self._ramps = bool(self._ramps), {}
         for name, motor in self._motors.items():
             sensor = motor.getPositionSensor()
             if sensor is None:
                 continue
             here = sensor.getValue()
-            self._set_motor_position(motor, here, name)
-            if name in self._proximal_motors:
-                self._set_motor_position(self._proximal_motors[name], here, name)
+            for m in self._joint_motors(name):
+                if ramping:
+                    # The ramp's last speed limit can be ~0: the joint could
+                    # not hold its position against gravity with it.
+                    self._set_motor_velocity(m, self.DEFAULT_SPEED)
+                self._set_motor_position(m, here, name)
 
     def _apply_pending_halt(self) -> None:
         if self._pending_halt:
@@ -639,7 +806,7 @@ class WebotsBackend(RobotBackend):
             return False
         self._apply_pending_halt()
         ms = int(duration_ms if duration_ms is not None else self._timestep)
-        alive = self._robot.step(ms) != -1
+        alive = self._step_sim(ms) != -1
         self._poll_estop_keys()
         return alive
 
@@ -686,10 +853,10 @@ class WebotsBackend(RobotBackend):
                 offset = self._home_offsets.get(motor_name, 0.0)
                 if timeout <= 0:
                     return sensor.getValue() + offset
-                start = time.time()
                 webots_pos_old = sensor.getValue()
-                while (time.time() - start) < timeout:
-                    self._robot.step(self._timestep)
+                for _ in range(self._steps_for(timeout)):   # simulated time
+                    if self._step_sim() == -1:
+                        break
                     self._poll_estop_keys()
                     webots_pos = sensor.getValue()
                     # Check if motor has stabilized (same reading twice)
@@ -767,9 +934,9 @@ class WebotsBackend(RobotBackend):
             prev_readings[name] = sensor.getValue()
 
         stable_count = 0
-        start = time.time()
-        while (time.time() - start) < timeout:
-            self._robot.step(self._timestep)
+        for _ in range(self._steps_for(timeout)):   # simulated time
+            if self._step_sim() == -1:
+                break
             self._poll_estop_keys()
 
             all_stable = True
@@ -814,9 +981,10 @@ class WebotsBackend(RobotBackend):
 
         Args:
             positions_radians: Dict mapping motor names to positions in radians.
-            velocity_centideg: Speed in centidegrees/second, applied with
-                ``Motor.setVelocity`` (capped at the proto's maxVelocity).
-                None = the proto's maximum.
+            velocity_centideg: Speed in centidegrees/second (capped at the
+                proto's maxVelocity). With ``realistic_motion`` the joint
+                ramps up to it and brakes to a stop at the target; without,
+                it is ``Motor.setVelocity`` and None = the proto's maximum.
         """
         if not self.is_connected:
             return False
@@ -829,6 +997,9 @@ class WebotsBackend(RobotBackend):
                 webots_pos = position - offset
                 logger.debug(f"Setting {joint_name} to {position:.4f} rad absolute "
                              f"(webots={webots_pos:.4f}, offset={offset:.4f})")
+                if self.realistic_motion:
+                    self._ramp_to(joint_name, webots_pos, speed)
+                    continue
                 motor = self._motors[joint_name]
                 self._set_motor_velocity(motor, speed)
                 self._set_motor_position(motor, webots_pos, joint_name)
@@ -839,7 +1010,7 @@ class WebotsBackend(RobotBackend):
                     self._set_motor_position(proximal, webots_pos, joint_name)
 
         # Step simulation once to initiate movement
-        self._robot.step(self._timestep)
+        self._step_sim()
         self._poll_estop_keys()
         return True
 
@@ -894,8 +1065,9 @@ class WebotsBackend(RobotBackend):
                 targets_rad[name] = pos
                 tolerances_rad[name] = tolerance
 
-        start_time = time.time()
-        max_steps = int(timeout * 1000 / self._timestep)  # Convert timeout to max simulation steps
+        # Simulated time: a laptop that simulates slower than real time must
+        # not give up while the joint is still on its way.
+        max_steps = self._steps_for(timeout)
         required_stable = self.VERIFY_CONSECUTIVE_READS
         stable_count = 0
 
@@ -909,7 +1081,7 @@ class WebotsBackend(RobotBackend):
                 self._apply_pending_halt()
                 return False
             # Step simulation to let motors move (and register the new target)
-            if self._robot.step(self._timestep) == -1:
+            if self._step_sim() == -1:
                 return False
             stepped = True
             self._poll_estop_keys()
@@ -929,7 +1101,9 @@ class WebotsBackend(RobotBackend):
                 current_pos = sensor.getValue() + offset
                 error = abs(current_pos - target_rad)
 
-                if error > tolerances_rad[joint_name]:
+                # Inside the tolerance on the way THROUGH the target is not
+                # arrived: the joint brakes beyond it and comes back.
+                if error > tolerances_rad[joint_name] or not self._ramp_arrived(joint_name):
                     all_within_tolerance = False
                     break
 
@@ -939,10 +1113,6 @@ class WebotsBackend(RobotBackend):
                     return True
             else:
                 stable_count = 0
-
-            # Also check wall-clock timeout
-            if (time.time() - start_time) >= timeout:
-                return False
 
         return stepped and stable_count >= required_stable
 
@@ -971,10 +1141,11 @@ class WebotsBackend(RobotBackend):
         step_ms = max(1, round(1000.0 / rate_hz / self._timestep)) * self._timestep
         total = len(waypoints)
         speed = self.default_speed
-        for name in joint_indices:
-            self._set_motor_velocity(self._motors[name], speed)
-            if name in self._proximal_motors:
-                self._set_motor_velocity(self._proximal_motors[name], speed)
+        if not self.realistic_motion:
+            for name in joint_indices:
+                self._set_motor_velocity(self._motors[name], speed)
+                if name in self._proximal_motors:
+                    self._set_motor_velocity(self._proximal_motors[name], speed)
 
         for i, point in enumerate(waypoints):
             if self._stopped:
@@ -986,12 +1157,17 @@ class WebotsBackend(RobotBackend):
                 position = point[idx]
                 offset = self._home_offsets.get(name, 0.0)
                 webots_pos = position - offset
+                if self.realistic_motion:
+                    # Each waypoint is a new target for the servo's ramp,
+                    # as each is a new position command on the robot.
+                    self._ramp_to(name, webots_pos, speed)
+                    continue
                 self._set_motor_position(self._motors[name], webots_pos, name)
 
                 if name in self._proximal_motors:
                     self._set_motor_position(self._proximal_motors[name], webots_pos, name)
 
-            if self._robot.step(step_ms) == -1:
+            if self._step_sim(step_ms) == -1:
                 return False
             self._poll_estop_keys()
 

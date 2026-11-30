@@ -47,7 +47,7 @@ WebotsBackend(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `step_ms` | `int` | `50` | Unused; kept so old code keeps running. Use `run_trajectory(rate_hz=...)`. |
-| `realistic_motion` | `bool` | `True` | Move like the real robot: at most 150 deg/s, ramped with 150 deg/s², and `speed=` is honoured. `False` restores the proto's instant motors (20 rad/s ≈ 1150 deg/s, no ramp). |
+| `realistic_motion` | `bool` | `True` | Move like the real robot: at most 150 deg/s, speeding up and braking with 150 deg/s², stopping at the target without overshooting (the servo bricklet's trapezoid), and `speed=` is honoured. A blocking command returns once the joint has arrived. `False` restores the proto's instant motors (20 rad/s ≈ 1150 deg/s, no ramp). |
 | `estop_keys` | `bool`, `str` or list | `True` | Emergency stop for practice: **Space** while the 3D view has focus (Webots does not pass Esc to controllers). Armed by the first motion command; typing in the editor never triggers it. `False` if your controller reads the keyboard itself. |
 | `stop_button` | `bool` | `True` | STOP window while the stop is armed, as on the robot ("Klick · Leertaste im 3D-Fenster"). |
 
@@ -55,16 +55,30 @@ WebotsBackend(
     With instant motors a loop that adds `K * error` to the target **every
     step** settles in a few steps. With the real robot's ramps the head lags
     behind, the increments pile up, and the loop overshoots until the object
-    leaves the image (measured in the course world for K = 10 to 45). Base
-    the correction on where the joint *is*:
+    leaves the image (measured in the course world from K = 20; at K = 10 it
+    overshoots and settles). Base the correction on where the joint *is*:
 
     ```python
     ist = sim.get_joint(Joint.TURN_HEAD, timeout=0)     # instant read
     sim.set_joint(Joint.TURN_HEAD, ist + K * error, async_=True)
     ```
 
-    That settled in 8-16 steps for K = 10 to 31 with realistic motion, and
-    behaves the same way on the robot.
+    With realistic motion that settles for K up to 62 (K = 31 in one step
+    without overshooting) and swings for good from about 66, as the
+    textbook limit 2 / gain of the camera predicts; it behaves the same way
+    on the robot.
+
+!!! note "Why the ramp runs in pib3, not in Webots"
+    Webots' `Motor.setAcceleration` limits speeding up and braking alike,
+    but its position controller does not start braking in time: up to
+    pib3 0.3.0 a head move from 0 % to 40 % arrived at full speed, swung to
+    67 % and back, and a blocking `set_joint` returned on the way through.
+    Since 0.3.1 pib3 runs the trapezoid itself, one basic time step at a
+    time, measured against the joint's own sensor, and Webots only follows
+    it. A target that moves closer than the joint can stop (a control loop)
+    is passed and approached again, never braking harder than 150 deg/s².
+    Timeouts count **simulated** seconds, so a laptop that simulates slower
+    than real time does not give up early.
 
 **Example:**
 
