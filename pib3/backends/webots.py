@@ -139,6 +139,19 @@ class WebotsBackend(RobotBackend):
     DEFAULT_ACCELERATION = 150.0   # deg/s^2
     DEFAULT_DECELERATION = 150.0   # deg/s^2
 
+    #: go_home() ends in the real robot's rest pose. The proto zero holds the
+    #: arms raised in a V; these angles let them hang straight beside the body
+    #: (elbow at its stretched limit). The proto zero stays 0 rad, so
+    #: set_joint() positions are unchanged.
+    HOME_POSE_RAD = {
+        "shoulder_vertical_left": math.pi / 2,
+        "shoulder_horizontal_left": -math.pi / 2,
+        "elbow_left": -math.pi / 4,
+        "shoulder_vertical_right": -math.pi / 2,
+        "shoulder_horizontal_right": math.pi / 2,
+        "elbow_right": -math.pi / 4,
+    }
+
     #: The emergency stop works in the simulator too, so it can be practised
     #: before the real arm. Keys come from Webots' own keyboard device, which
     #: only sees key presses while the 3D view has focus: typing in the editor

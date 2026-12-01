@@ -229,6 +229,13 @@ class RobotBackend(ABC):
     # override this with a conservative value (see RealRobotBackend).
     DEFAULT_HOME_SPEED: Optional[float] = None
 
+    # Rest pose that go_home() drives to, in radians per motor; motors not
+    # listed go to 0 rad. On the real robot 0 rad (servo zero) already is the
+    # rest pose, arms hanging beside the body. A backend whose zero differs
+    # (Webots: arms raised in a V) lists the joints that need another value,
+    # so go_home() ends in the same pose everywhere.
+    HOME_POSE_RAD: Dict[str, float] = {}
+
     # Speed (deg/s) for every motion command that passes no ``speed``. None
     # means "backend native". A fixed default keeps a call's speed independent
     # of what ran before it (an earlier go_home() used to leave every later
@@ -1152,11 +1159,12 @@ class RobotBackend(ABC):
     @property
     def home_percent(self) -> Dict[str, float]:
         """
-        Home position (0 radians) expressed as percentage for each joint.
+        Home position (the rest pose of ``go_home``) as percentage per joint.
 
-        This is the Webots starting position / real robot servo zero.
-        For symmetric joints (-90° to +90°), this is 50%.
-        For asymmetric joints (e.g. elbow: -45° to +90°), this varies.
+        This is the real robot's servo zero. In Webots the arms differ from
+        the proto zero (see ``HOME_POSE_RAD``); every other joint homes to
+        0 rad. For symmetric joints (-90° to +90°) at 0 rad this is 50%; for
+        asymmetric joints (e.g. elbow: -45° to +90°) it varies.
 
         Note:
             0 radians is a *physical* convention, not a fixed percentage:
@@ -1173,7 +1181,8 @@ class RobotBackend(ABC):
         result = {}
         for name in self.MOTOR_NAMES:
             try:
-                result[name] = self._radians_to_percent(name, 0.0)
+                result[name] = self._radians_to_percent(
+                    name, self.HOME_POSE_RAD.get(name, 0.0))
             except ValueError:
                 pass
         return result
@@ -1185,11 +1194,15 @@ class RobotBackend(ABC):
         speed: Optional[float] = None,
     ) -> bool:
         """
-        Move all joints to the neutral starting position (0 radians).
+        Move all joints to the rest pose: head straight, arms hanging.
 
-        This is the canonical zero pose: Webots proto zero / real robot servo
-        zero.  Equivalent to ``set_joints({...: 0.0}, unit="rad")`` for all
-        joints.
+        On the real robot this is servo zero (0 rad for every joint). In
+        Webots the proto zero holds the arms raised in a V, so the simulator
+        homes the arm joints to the matching hanging pose instead
+        (``HOME_POSE_RAD``); the proto zero itself stays the reference for
+        ``set_joint``. Both backends therefore end ``go_home()`` in the same
+        pose, and a script tried in Webots does not swing the real arms
+        through a different start.
 
         Note:
             Startup state differs between backends. In Webots every motor is
@@ -1197,8 +1210,8 @@ class RobotBackend(ABC):
             file). The real robot powers on with its servos **un-driven** — the
             arms and fingers hang loose and report arbitrary positions until a
             command is sent. Calling ``go_home()`` is therefore the way to put
-            the real robot into the same defined pose the simulator starts in
-            (in direct mode this also enables/holds the servos).
+            either backend into the same defined rest pose (on the real robot
+            in direct mode this also enables/holds the servos).
 
         Warning:
             Homing is the only motion that starts from a **fully unknown**
@@ -1226,10 +1239,11 @@ class RobotBackend(ABC):
 
         Example:
             >>> with backend as robot:
-            ...     robot.go_home()             # all joints to 0 rad, safe speed
+            ...     robot.go_home()             # rest pose, safe speed
             ...     robot.go_home(speed=90.0)   # deliberately faster
         """
-        home = {name: 0.0 for name in self.MOTOR_NAMES}
+        home = {name: self.HOME_POSE_RAD.get(name, 0.0)
+                for name in self.MOTOR_NAMES}
         effective_speed = speed if speed is not None else self.DEFAULT_HOME_SPEED
         return self.set_joints(
             home,

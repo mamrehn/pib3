@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Webots: `go_home()` ends in the real robot's rest pose
+
+- In Webots `go_home()` used to drive every joint to the proto zero, which
+  holds the arms raised in a V. On the real robot the same call ends with the
+  arms hanging beside the body, so a script tried in the simulator started
+  from a different pose than on the robot. Webots now homes the arm joints to
+  the hanging pose (`WebotsBackend.HOME_POSE_RAD`: shoulders ±90°, elbows
+  −45°); every other joint still homes to 0 rad, and `home_percent` reports
+  the new pose.
+- The proto zero is unchanged, so `set_joint()` and trajectories in radians,
+  degrees or percent move to the same positions as before.
+
 ## 0.3.1 (2026-11-30)
 
 ### Webots: the simulated servos brake like the real ones
