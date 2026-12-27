@@ -1844,7 +1844,7 @@ class RobotBackend(ABC):
         if self.STOP_ON_CTRL_C:
             ways.append(self.CTRL_C_HINT)
         if self._stop_button is not None:
-            ways.append("the STOP button")
+            ways.append(self._stop_button.description)
         if ways:
             logger.warning("Emergency stop armed: %s.", " / ".join(ways))
 

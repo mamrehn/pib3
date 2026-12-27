@@ -20,13 +20,13 @@ plus defaults that keep a first run slow and inside the joint limits.
 | **Ctrl+C** in the terminal that runs the program | everywhere | nothing |
 | **STOP button** on screen (click, or Space/Esc while it has focus) | everywhere with a desktop | tkinter (included in the python.org and current uv builds) |
 | **Teacher's remote stop** `pib3-estop --host <robot>` | any laptop on the robot's network | nothing on the student laptop |
-| **Space in Webots** (3D view focused) | the simulation, for practice | nothing |
+| **Space in Webots** (3D view focused), or a click on the [button in the world](#a-button-in-the-world) | the simulation, for practice | nothing |
 
 The stop **arms itself with the first motion command** of a program and
 stays armed until the program ends, including the pauses between moves. At
 that moment the **STOP window** appears (top right, always on top). It is the
-visible sign that the stop is armed, and it lists every way to stop that works
-on this computer:
+visible sign that the stop is armed: a yellow box with a round red button. It
+lists every way to stop that works on this computer:
 
 ```text
 NOT-AUS SCHARF · pib-01            (English systems: E-STOP ARMED)
@@ -106,16 +106,41 @@ move on their own, after the program had already ended.
 
 ## Practise it in Webots
 
-`pib3.Webots()` has the same stop and the same STOP window ("Klick ·
-Leertaste im 3D-Fenster"), so it can be practised before anyone stands next to
-a real arm. Click into the 3D view, press **Space** (or click the STOP
-window): the joints freeze, and the next motion command ends the controller
+`pib3.Webots()` has the same stop, so it can be practised before anyone stands
+next to a real arm. Click into the 3D view and press **Space**, or click the
+red button: the joints freeze, and the next motion command ends the controller
 with `EmergencyStopError`. Reset the simulation to continue.
 
 Webots only passes key presses to the controller while its 3D view has
 focus. Typing in the editor while the simulation runs therefore never stops
 it, and no permission is needed. Webots does not pass Esc to controllers, so
 Space is the key here, the same key that works on the robot.
+
+### A button in the world
+
+The red button is either the STOP window ("Klick · Leertaste im 3D-Fenster"),
+or a button that stands in the world next to pib, so that no window covers the
+simulation. pib3 uses the one in the world if it finds one. It lights up when
+the stop arms and turns grey after a stop, like the window. The simulation has
+to run: a click while it is paused counts when it continues.
+
+The world needs:
+
+- pib as a supervisor: `supervisor TRUE`.
+- The button twice, as `DEF NOTAUS` and, 10 m under the floor, `DEF NOTAUS_2`.
+  Webots does not report a second click on the same object; pib3 then swaps
+  the two.
+- A PROTO of your own for it, with a `Solid` as root, a field `translation`,
+  and the `SFVec3f` fields `aus` (off), `scharf` (armed) and `gestoppt`
+  (stopped). Each is the `translation` of the parts that make this look: pib3
+  sets it to `0 0 0` for the look that is due and to `0 0 -10` for the others.
+
+```
+DEF NOTAUS Notaus { translation -0.85 0.95 0 }
+DEF NOTAUS_2 Notaus { translation -0.85 0.95 -10 name "NOT-AUS 2" }
+```
+
+Place it to the side of pib and behind it: pib's arms reach 0.87 m.
 
 ## If the keys do not work
 

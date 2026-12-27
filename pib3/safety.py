@@ -386,6 +386,9 @@ class StopButton:
     ends.
     """
 
+    #: How the "Emergency stop armed" message names this button.
+    description = "the STOP button"
+
     def __init__(self, on_stop: Callable[[], None], title: str = "pib3",
                  script: Optional[str] = None,
                  triggers: Sequence[str] = ("click",), effect: str = "robot",

@@ -119,6 +119,41 @@ class Camera:
                                 getSizeOnImage=lambda: (6, 6), getModel=lambda: "ball")]
 
 
+class Field:
+    def __init__(self, value):
+        self.value = value
+
+    def getSFVec3f(self):
+        return list(self.value)
+
+    def setSFVec3f(self, value):
+        self.value = list(value)
+
+
+class Button:
+    """One of the two ``Notaus`` nodes of a world, with the fields of its PROTO."""
+
+    def __init__(self, number, z):
+        self.number = number
+        self.fields = {"translation": Field([-0.85, 0.95, z]), "aus": Field([0, 0, 0]),
+                       "scharf": Field([0, 0, -10]), "gestoppt": Field([0, 0, -10])}
+
+    def getId(self):
+        return self.number
+
+    def getField(self, name):
+        return self.fields.get(name)
+
+    @property
+    def stands(self):
+        return self.fields["translation"].value[2] == 0
+
+    @property
+    def look(self):
+        look, = [name for name in ("aus", "scharf", "gestoppt") if self.fields[name].value[2] == 0]
+        return look
+
+
 class Keyboard:
     def __init__(self):
         self.queue = []
@@ -142,12 +177,14 @@ def proto_motors():
         text, re.S)}
 
 
-def controller_module(start=None):
+def controller_module(start=None, buttons=False, supervisor=True):
     """A fresh ``controller`` module, as each Webots program gets one.
 
     Args:
         start: Angles (radians) of motors that are not at zero when the
             program starts, as in a world saved after the robot had moved.
+        buttons: The world has the emergency-stop button to click.
+        supervisor: The world file says ``supervisor TRUE``.
     """
     class Robot:
         created = None
@@ -186,4 +223,23 @@ def controller_module(start=None):
                     motor.advance(TIMESTEP / 1000.0)
             return 0
 
-    return SimpleNamespace(Robot=Robot)
+    class Supervisor(Robot):
+        def __init__(self):
+            super().__init__()
+            self.selected = None
+            self.buttons = {"NOTAUS": Button(7, 0), "NOTAUS_2": Button(8, -10)} if buttons else {}
+
+        def getSupervisor(self):
+            return supervisor
+
+        def getFromDef(self, name):
+            return self.buttons.get(name)
+
+        def getSelected(self):
+            return self.selected
+
+        def click(self):
+            """What Webots does on a click on the button that stands there."""
+            self.selected, = [b for b in self.buttons.values() if b.stands]
+
+    return SimpleNamespace(Robot=Robot, Supervisor=Supervisor)

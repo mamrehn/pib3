@@ -24,8 +24,13 @@ import sys
 import threading
 from typing import Optional
 
+# A yellow box with a round red button, like the button in the Webots course
+# world: whoever practised there finds it again here.
+BOX = "#ffc400"
+DARK = "#1f2123"
 RED = "#c62828"
 RED_ACTIVE = "#e53935"
+RED_OFF = "#5d2a2a"
 GREY = "#424242"
 YELLOW = "#ffd54f"
 
@@ -112,38 +117,50 @@ def main(argv=None) -> int:
         return 3
 
     root.title(f"{t['scharf']} - {args.title}")
-    root.configure(bg=RED)
+    root.configure(bg=BOX)
     root.attributes("-topmost", True)
-    width, height = 300, 236
+    width, height = 300, 290
     x = max(0, root.winfo_screenwidth() - width - 40)
     root.geometry(f"{width}x{height}+{x}+60")
-    root.minsize(220, 180)
+    root.minsize(220, 230)
 
-    kopf = tk.Label(root, bg=RED, fg="white", font=("Helvetica", 11, "bold"))
+    kopf = tk.Label(root, bg=BOX, fg=DARK, font=("Helvetica", 11, "bold"))
     kopf.pack(fill="x", pady=(8, 0))
-    gross = tk.Label(root, bg=RED, fg="white", cursor="hand2")
+    klein = tk.Label(root, bg=BOX, fg=DARK, font=("Helvetica", 11), justify="center")
+    klein.pack(side="bottom", fill="x", pady=(0, 10))
+    gross = tk.Canvas(root, bg=BOX, highlightthickness=0, cursor="hand2", width=10, height=10)
     gross.pack(expand=True, fill="both")
-    klein = tk.Label(root, bg=RED, fg="white", font=("Helvetica", 11), justify="center")
-    klein.pack(fill="x", pady=(0, 10))
     widgets = (root, kopf, gross, klein)
 
-    state = {"stopped": False}
+    state = {"stopped": False, "hover": False}
+
+    def draw(_event=None) -> None:
+        """The round button, as large as the window allows."""
+        b, h = gross.winfo_width(), gross.winfo_height()
+        r = max(20, min(b, h) / 2 - 6)
+        gross.delete("all")
+        stopped = state["stopped"]
+        gross.create_oval(b / 2 - r, h / 2 - r, b / 2 + r, h / 2 + r, width=5, outline=DARK,
+                          fill=RED_OFF if stopped else RED_ACTIVE if state["hover"] else RED)
+        # Negative font sizes are pixels: the word fits the circle on every screen.
+        gross.create_text(b / 2, h / 2, text="STOP", fill=YELLOW if stopped else "white",
+                          font=("Helvetica", -int(r * 0.62), "bold"))
 
     def show_armed() -> None:
         state["stopped"] = False
         for w in widgets:
-            w.configure(bg=RED)
-        kopf.configure(text=f"{t['scharf']} · {args.title}", fg="white")
-        gross.configure(text="STOP", fg="white", font=("Helvetica", 56, "bold"))
-        klein.configure(text=f"{ausloeser}\n{t[args.wirkung]}")
+            w.configure(bg=BOX)
+        kopf.configure(text=f"{t['scharf']} · {args.title}", fg=DARK, font=("Helvetica", 11, "bold"))
+        klein.configure(text=f"{ausloeser}\n{t[args.wirkung]}", fg=DARK)
+        draw()
 
     def show_stopped(reason: str) -> None:
         state["stopped"] = True
         for w in widgets:
             w.configure(bg=GREY)
-        kopf.configure(text=f"{t['gestoppt']} · {args.title}", fg=YELLOW)
-        gross.configure(text=t["gestoppt"], fg=YELLOW, font=("Helvetica", 34, "bold"))
-        klein.configure(text=f"{reason}\n{t['halten']}\n{t['neustart']}")
+        kopf.configure(text=f"{t['gestoppt']} · {args.title}", fg=YELLOW, font=("Helvetica", 16, "bold"))
+        klein.configure(text=f"{reason}\n{t['halten']}\n{t['neustart']}", fg=YELLOW)
+        draw()
 
     def press(_event=None):
         _say("STOP")
@@ -151,14 +168,14 @@ def main(argv=None) -> int:
         return "break"
 
     def hover(on: bool) -> None:
-        if not state["stopped"]:
-            for w in widgets:
-                w.configure(bg=RED_ACTIVE if on else RED)
+        state["hover"] = on
+        draw()
 
     for widget in widgets:
         widget.bind("<Button-1>", press)
     gross.bind("<Enter>", lambda _e: hover(True))
     gross.bind("<Leave>", lambda _e: hover(False))
+    gross.bind("<Configure>", draw)
     # Stop keys while the window has focus (where a global key hook is not
     # allowed). No Enter: a window that pops up under a typing hand must not
     # turn the next Return into a stop.

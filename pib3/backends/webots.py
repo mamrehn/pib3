@@ -15,6 +15,7 @@ from .._threads import wait
 from ..safety import describe_keys
 from .base import PositionsType, RobotBackend, UnitType, _check_number
 from .hints import Report, hint
+from .webots_button import WorldStopButton
 
 if TYPE_CHECKING:
     from .webots_camera import WebotsAISubsystem, WebotsCameraSubsystem
@@ -177,7 +178,8 @@ class WebotsBackend(RobotBackend):
     CONNECT_EXAMPLE = "'with pib3.Webots() as sim:' or sim.connect()"
     #: Webots starts controllers without a terminal.
     STOP_ON_CTRL_C = False
-    #: The STOP window shows that the stop is armed, as on the robot.
+    #: A button shows that the stop is armed, as on the robot: the one in the
+    #: world (webots_button.py) or, if the world has none, the STOP window.
     ESTOP_BUTTON_DEFAULT = True
     STOP_EFFECT = "sim"
 
@@ -211,8 +213,10 @@ class WebotsBackend(RobotBackend):
                 not pass Esc to controllers); a key name or list for others;
                 False for none (e.g. if your controller reads the keyboard
                 itself).
-            stop_button: Show the on-screen STOP button while the stop is
-                armed (default True, as on the robot); False never.
+            stop_button: Offer a STOP button to click while the stop is armed
+                (default True, as on the robot). A world with a node
+                ``DEF NOTAUS`` has its own button next to the robot; any
+                other world gets the STOP window. False: neither.
         """
         super().__init__()
         self.step_ms = step_ms
@@ -366,13 +370,17 @@ class WebotsBackend(RobotBackend):
         if self._robot is not None:
             return
         try:
-            from controller import Robot
+            import controller
         except ImportError:
             raise ImportError(
                 "Webots controller module not found. This program has to be "
                 "started by Webots, as the controller of the robot."
             ) from None
 
+        Robot = controller.Robot
+        supervisor = getattr(controller, "Supervisor", None)
+        if supervisor is not None and issubclass(supervisor, Robot):
+            Robot = supervisor           # the same robot, plus what a supervisor may do
         robot = getattr(Robot, "created", None) or Robot()
         shared = self._shared
         first = shared is None or shared.robot is not robot
@@ -606,6 +614,19 @@ class WebotsBackend(RobotBackend):
     def _stop_button_title(self) -> str:
         return "Webots"
 
+    def _open_stop_button(self, title: Optional[str] = None, wait: bool = True) -> bool:
+        """Use the button that stands in the world; without one, open the window."""
+        if self._stop_button is not None and self._stop_button.running:
+            return True
+        button = WorldStopButton.find(self._robot) if self._robot is not None else None
+        if button is None:
+            return super()._open_stop_button(title=title, wait=wait)
+        button.arm()
+        self._stop_button = button
+        if self._stopped:
+            button.notify_stopped(self._stop_reason or "")
+        return True
+
     def _stop_triggers(self):
         triggers = ["click"]
         if self._estop_keys and self._estop_keys_ok and "space" in self._estop_keys:
@@ -648,7 +669,11 @@ class WebotsBackend(RobotBackend):
         self._estop_keys = ()
 
     def _poll_estop_keys(self) -> None:
-        """Check the keyboard for a stop key; runs on the controller's thread."""
+        """Check the world's button and the stop keys; runs on the controller's thread."""
+        button = self._stop_button
+        if isinstance(button, WorldStopButton) and button.pressed() and not self._stopped:
+            self.stop(reason="STOP button")
+            return
         keyboard = self._keyboard
         if keyboard is None or self._stopped:
             return

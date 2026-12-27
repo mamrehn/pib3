@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **The emergency-stop button can stand in the Webots world.** If a world has
+  one (`DEF NOTAUS`, see *Safety and Emergency Stop*), a click on it in the 3D
+  view stops pib, and the STOP window no longer covers the simulation. Every
+  other world gets the window as before, and Space works in both.
+- The STOP window looks like that button: a yellow box with a round red button.
+- In Webots, pib3 creates the robot as a `Supervisor`. This changes nothing for
+  a robot without `supervisor TRUE`.
+
 ## 0.4.0 (2026-12-27)
 
 Existing programs keep working. What behaves differently is marked **changed**.
