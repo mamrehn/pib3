@@ -45,7 +45,7 @@ If something does not work, `robot.diagnose()` checks the connection, the motor 
 from pib3 import Joint, Robot
 
 with Robot(host="172.26.34.149") as robot:
-    robot.set_joint(Joint.TURN_HEAD, 70)               # percent of the joint's range
+    robot.set_joint(Joint.TURN_HEAD, 70)               # percent of its range
     robot.set_joint(Joint.TURN_HEAD, -30, unit="deg")  # degrees
     robot.set_joint(Joint.TURN_HEAD, 0.0, unit="rad")  # radians
 ```
@@ -59,8 +59,8 @@ Percent is the default unit: 0 is one end of the joint's range, 100 the other, 5
 `speed` is given in degrees per second. Without it a joint moves at 150, which looks fast on a real arm. For a first try, slow down the whole program:
 
 ```python
-robot.default_speed = 45                               # for every movement from here on
-robot.set_joint(Joint.ELBOW_LEFT, 70, speed=20)        # only for this one
+robot.default_speed = 45                          # for every movement from here on
+robot.set_joint(Joint.ELBOW_LEFT, 70, speed=20)   # only for this one
 ```
 
 ### Waiting or Not
@@ -94,7 +94,7 @@ robot.set_joints({
 ### Back to the Rest Pose
 
 ```python
-robot.go_home()                                        # slowly: 10 degrees per second
+robot.go_home()   # slowly: 10 degrees per second
 ```
 
 The arms hang down and the head looks straight ahead afterwards.
@@ -107,7 +107,7 @@ The arms hang down and the head looks straight ahead afterwards.
 percent = robot.get_joint(Joint.ELBOW_LEFT)
 degrees = robot.get_joint(Joint.ELBOW_LEFT, unit="deg")
 
-arm = robot.get_joints("left_arm")                     # a group: {"elbow_left": 50.0, ...}
+arm = robot.get_joints("left_arm")   # a group: {"elbow_left": 50.0, ...}
 some = robot.get_joints([Joint.ELBOW_LEFT, Joint.WRIST_LEFT])
 everything = robot.get_joints()
 ```

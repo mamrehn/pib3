@@ -285,7 +285,7 @@ thing.scalars["yaw"]            # head pose model: degrees
       show_source: false
 
 ```python
-percent = hand.finger_angles.to_servo_values()     # {"index": 75.0, "middle": 80.0, ...}
+percent = hand.finger_angles.to_servo_values()   # {"index": 75.0, ...}
 robot.set_joint("index_left_stretch", percent["index"], async_=True)
 ```
 

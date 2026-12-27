@@ -19,7 +19,8 @@ Repository statistics:
 | 🔄 **Same Code Everywhere** | Test in Webots simulation, then run on real robot |
 | 🎮 **Joint Control** | Read/write motors with IDE autocomplete via `Joint` enum |
 | 📐 **Multiple Units** | Work in percent (0-100%), degrees, or radians |
-| ✍️ **Trajectory Generation** | Convert 2-D images to 3-D robot arm drawing trajectories |
+| 🎯 **Hand Positions** | Say where the hand shall be, pib3 computes the angles (inverse kinematics) |
+| ✍️ **Drawing** | pib draws a picture with its finger or a pencil |
 | 🖐️ **Hand Poses** | Pre-defined gestures or custom poses saved as JSON |
 | 📷 **Camera** | pib's camera image, as a NumPy array or a file |
 | 🤖 **AI Vision** | Things, people, hands and faces, recognized on the camera |
@@ -29,13 +30,14 @@ Repository statistics:
 
 ## Installation
 
-**Windows** (PowerShell) — read [Windows prerequisites](#windows-prerequisites) first:
+You need Python 3.11 or newer, 64-bit. In a new folder:
+
+**Windows** (PowerShell):
 
 ```powershell
-py -3.14 -m venv venv
+py -m venv venv
 .\venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip setuptools wheel
-pip install -U "pib3 @ git+https://github.com/mamrehn/pib3.git"
+pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
 ```
 
 **Linux / macOS:**
@@ -43,81 +45,37 @@ pip install -U "pib3 @ git+https://github.com/mamrehn/pib3.git"
 ```bash
 python3 -m venv venv
 source ./venv/bin/activate
-pip install -U "pib3 @ git+https://github.com/mamrehn/pib3.git"
+pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
 ```
 
-Local audio playback, recording and text-to-speech are an optional extra:
-`pip install -U "pib3[audio] @ git+https://github.com/mamrehn/pib3.git"`
-(Linux: `sudo apt-get install libportaudio2 portaudio19-dev` first).
+No Git on your computer? This does the same:
 
-### Windows prerequisites
-
-Two things must be in place before `pip install` succeeds. Getting either wrong is what
-produces the usual wall of red text.
-
-#### 1. Python 3.11-3.14, 64-bit — not the newest release
-
-`roboticstoolbox-python` publishes compiled wheels for **CPython 3.11 to 3.14 on
-`win_amd64`**. On the **Python 3.15** that [python.org](https://www.python.org/downloads/)
-currently offers as its default download button, pip takes its pure-Python wheel instead:
-the install succeeds, but the IK runs about 25 times slower. On an older or a 32-bit
-interpreter there is no usable wheel at all, so pip would compile C extensions from source
-and fail with `error: Microsoft Visual C++ 14.0 or greater is required`. Installing a
-redistributable does not fix that: the redistributable is a *runtime*, not a compiler.
-
-pib3 therefore declares `requires-python = ">=3.11,<3.15"`, so pip stops early with a
-readable message:
-
-```text
-ERROR: Package 'pib3' requires a different Python: 3.15.2 not in '<3.15,>=3.11'
+```bash
+pip install --no-cache-dir https://github.com/mamrehn/pib3/archive/refs/heads/main.zip
 ```
 
-If you see that, you are on the wrong interpreter — not missing a build tool.
+What not everybody needs is optional. Put the name in brackets, for example
+`"pib3[audio] @ git+https://github.com/mamrehn/pib3.git"`:
 
-Install the latest **3.14.x** *Windows installer (64-bit)* from the
-[Windows downloads page](https://www.python.org/downloads/windows/) and tick
-**"Add python.exe to PATH"**. Then check what you actually have:
-
-```powershell
-py --list   # lists every installed interpreter
-py -3.14 -c "import sys, platform; print(sys.version, platform.machine())"
-# expected: 3.14.x ...  AMD64
-```
-
-`AMD64` matters — a 32-bit (`x86`) Python has no wheels for `scipy`, which
-`roboticstoolbox-python` needs. Always create the environment with that interpreter
-(`py -3.14 -m venv venv`), never with a bare `python` that may point at 3.15.
-
-#### 2. Git for Windows
-
-The install command fetches from a Git URL, so `git` must be on `PATH` or pip aborts with
-`Cannot find command 'git' - do you have 'git' installed and in your PATH?`.
-
-Install [Git for Windows](https://git-scm.com/download/win), then verify in a **newly
-opened** terminal (`PATH` changes do not reach already-running shells):
-
-```powershell
-git --version
-```
-
-#### Troubleshooting
-
-| Symptom | Cause and fix |
+| Extra | Brings |
 |---|---|
-| `error: Microsoft Visual C++ 14.0 or greater is required` | No wheel matches your interpreter, so pip is building from source. Fix the Python version (step 1) — that resolves it in almost every case. Only if you truly must build from source, install the [Visual C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and select the **"Desktop development with C++"** workload; the redistributable alone will not do. |
-| `Cannot find command 'git'` | Step 2, then reopen the terminal. |
-| `Package 'pib3' requires a different Python` | Your interpreter is outside 3.11-3.14. Step 1 — do not try to force it with `--ignore-requires-python`. |
-| `No matching distribution found ...`, or pip resolves a years-old `roboticstoolbox-python` and then fails to build it | A 32-bit install, or a stale checkout whose pins let pip backtrack. pip does not warn about this — it quietly picks a prehistoric release and compiles that instead. Step 1. |
-| `ImportError: DLL load failed while importing cv2` / `onnxruntime` at *runtime* (install succeeded) | Missing C++ runtime. Install the Visual C++ Redistributable: [x64](https://aka.ms/vs/17/release/vc_redist.x64.exe). |
-| `Activate.ps1 cannot be loaded because running scripts is disabled` | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, confirm, reopen PowerShell. Or use `venv\Scripts\activate.bat` from `cmd.exe`. |
-| `Could not install packages ... path too long` | Enable [long paths](https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation) or move the project close to the drive root, e.g. `C:\pib`. |
+| `audio` | sound, recording and speech on **your** computer (Linux: `sudo apt-get install libportaudio2` first). The robot speaks without it. |
+| `sim` | AI models for the simulated camera in Webots |
+| `toolbox` | the arms as models of the [Robotics Toolbox](https://github.com/petercorke/robotics-toolbox-python) |
 
-#### Windows on ARM (Snapdragon X, Surface Pro 11)
+### If it does not work
 
-Not supported natively: neither `roboticstoolbox-python` nor `opencv-python`
-publishes `win_arm64` wheels, so both would have to be compiled from source — and building
-OpenCV that way is impractical. Install the **x64** build of Python and let Windows run it
-under emulation, or use an x64 machine or WSL2.
+| Message | What to do |
+|---|---|
+| `Package 'pib3' requires a different Python` | Your Python is older than 3.11. Install a new one from [python.org](https://www.python.org/downloads/); on Windows tick **"Add python.exe to PATH"**. `py --list` shows what you have. |
+| `Cannot find command 'git'` | Take the command without Git, or install [Git](https://git-scm.com/downloads) and open a new terminal. |
+| `No matching distribution found for onnxruntime` | The extra `audio` needs Python 3.14 or older: one of its packages has not been released for 3.15 yet. |
+| `Microsoft Visual C++ 14.0 or greater is required` | A package has no ready-made file for your Python. That happens with a 32-bit Python: `py -c "import platform; print(platform.architecture())"` must say `64bit`. |
+| `Activate.ps1 cannot be loaded because running scripts is disabled` | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then open PowerShell again. Or use `venv\Scripts\activate.bat` in `cmd.exe`. |
+| `DLL load failed while importing cv2` | Install the Visual C++ Redistributable: [x64](https://aka.ms/vs/17/release/vc_redist.x64.exe). |
+| `Could not install packages ... path too long` | Move the folder close to the root of the drive, such as `C:\pib`, or enable [long paths](https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation). |
+
+More: [Installation Guide](https://mamrehn.github.io/pib3/getting-started/installation/).
 
 ## Quick Start
 
@@ -156,6 +114,10 @@ with pib3.Robot(host="172.26.34.149") as robot:  # the real robot
 
 `172.26.34.149` stands for the address of your robot. Set the environment
 variable `PIB3_HOST` to it, and `Robot()` without an address is enough.
+
+Head, elbows, forearms and hands move the same way on both. Shoulders, upper arms
+and wrists count in **opposite directions**: say where the hand shall be with
+[`move_hand()`](#move-the-hand-to-a-place), and pib3 takes care of that.
 
 Something does not work? `robot.diagnose()` checks the connection, the motors
 and their power, the emergency stop, the camera and the AI models, and prints
@@ -203,16 +165,38 @@ with Robot(host="172.26.34.149") as robot:
     robot.set_joints({j: 50.0 for j in LEFT_HAND_JOINTS})  # 50% grip
 ```
 
-### Image to Drawing Trajectory
+### Move the Hand to a Place
+
+```python
+from pib3 import Robot, solve_ik
+
+# in mm: 35 cm in front of pib, 20 cm to its left, 40 cm above the middle
+place = [-350, -200, 400]
+
+if solve_ik("left", place):                            # is it within reach?
+    with Robot(host="172.26.34.149") as robot:         # the same in Webots
+        robot.move_hand("left", place, speed=30)
+        print(robot.get_hand_position("left"))
+```
+
+Zero is in the middle of pib's torso, and x counts **backwards**: in front of pib
+it is negative. [Coordinate Systems](https://mamrehn.github.io/pib3/architecture/coordinates/)
+has a picture of it.
+
+### Draw a Picture
 
 ```python
 import pib3
 
-trajectory = pib3.generate_trajectory("drawing.png")
-trajectory.to_json("output.json")
+sketch = pib3.image_to_sketch("drawing.png")
+sketch.to_image().save("preview.png")             # what pib is going to draw
+
+trajectory = pib3.sketch_to_trajectory(sketch)
+print(trajectory.metadata["paper_config"])        # where the paper has to lie
+trajectory.to_json("drawing.json")
 
 with pib3.Robot(host="172.26.34.149") as robot:   # try it in Webots first
-    robot.run_trajectory("output.json")
+    robot.run_trajectory("drawing.json")
 ```
 
 ### Camera & AI Vision
@@ -315,13 +299,14 @@ with Robot(host="172.26.34.149") as robot:
 
 Full documentation: **[mamrehn.github.io/pib3](https://mamrehn.github.io/pib3/)**
 
-- [Installation Guide](https://mamrehn.github.io/pib3/getting-started/installation/) - Setup for Linux/Windows
+- [Installation Guide](https://mamrehn.github.io/pib3/getting-started/installation/) - Setup for Windows, Linux and macOS
 - [Quick Start](https://mamrehn.github.io/pib3/getting-started/quickstart/) - Basic usage examples
 - [Calibration Guide](https://mamrehn.github.io/pib3/getting-started/calibration/) - Configure joint limits
 - [API Reference](https://mamrehn.github.io/pib3/api/) - Complete API documentation
 - [Tutorials](https://mamrehn.github.io/pib3/tutorials/) - Step-by-step guides
+- [Examples](https://github.com/mamrehn/pib3/tree/main/examples) - Programs to run and change
 
 ## Acknowledgments
 
-- [PIB Project](https://pib.rocks/) - Open source humanoid robot
+- [PIB Project](https://pib.rocks/) - Open source humanoid robot; the arm model is that of its SDK
 - [Robotics Toolbox for Python](https://github.com/petercorke/robotics-toolbox-python)

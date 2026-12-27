@@ -117,12 +117,12 @@ nav:
       - Safety & Emergency Stop: getting-started/safety.md
   - Tutorials:
       - Overview: tutorials/index.md
-      - Image to Trajectory: tutorials/image-to-trajectory.md
       - Controlling the Robot: tutorials/controlling-robot.md
       - Camera, AI & IMU: tutorials/camera-ai-imu.md
-      - Low-Latency Mode: tutorials/low-latency-mode.md
+      - Image to Trajectory: tutorials/image-to-trajectory.md
       - Working with Sketches: tutorials/working-with-sketches.md
       - Custom Configurations: tutorials/custom-configurations.md
+      - Low-Latency Mode: tutorials/low-latency-mode.md
   - API Reference:
       - Overview: api/index.md
       - Core Types: api/types.md

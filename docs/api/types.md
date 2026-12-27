@@ -57,6 +57,9 @@ with Robot(host="172.26.34.149") as robot:
     found in Webots can therefore look different on your robot. Head, elbows,
     forearms and hands turn the same way.
 
+    `robot.move_hand()` does the same on both. More:
+    [The direction of the joints](../architecture/units.md#the-direction-of-the-joints).
+
 ---
 
 ## Stroke
@@ -124,6 +127,7 @@ A sketch is a collection of strokes representing a complete drawing.
         - total_length
         - bounds
         - add_stroke
+        - to_image
         - to_dict
         - from_dict
 
@@ -163,6 +167,9 @@ print(f"Strokes: {len(sketch)}")
 print(f"Total points: {sketch.total_points()}")
 print(f"Total length: {sketch.total_length()}")
 print(f"Bounds: {sketch.bounds()}")
+
+# Look at it: what pib is going to draw
+sketch.to_image().save("preview.png")
 ```
 
 !!! warning "`Sketch.bounds()` raises on empty sketches"

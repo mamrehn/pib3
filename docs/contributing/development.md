@@ -4,7 +4,7 @@ Complete guide for setting up a development environment.
 
 ## Prerequisites
 
-- Python 3.11-3.14, 64-bit (not 3.15 — `roboticstoolbox-python` has no compiled wheels for it yet)
+- Python 3.11 or newer, 64-bit
 - Git
 - A code editor (VS Code, PyCharm, etc.)
 
@@ -41,8 +41,9 @@ venv\Scripts\activate
 # Install in editable mode with the dev dependencies
 pip install -e ".[dev]"
 
-# Add the simulated-AI models (ultralytics, mediapipe) if you work on sim perception
-pip install -e ".[sim,dev]"
+# Add the simulated-AI models (ultralytics, mediapipe) for work on sim perception,
+# and the toolbox to compare the arm model with
+pip install -e ".[sim,toolbox,dev]"
 ```
 
 ## Verify Installation
@@ -69,8 +70,9 @@ pib3/
 │   ├── config.py              # Configuration classes
 │   ├── types.py               # Joint, HandPose, Sketch, ...
 │   ├── image.py               # Picture -> strokes
-│   ├── trajectory.py          # Strokes -> joint positions (IK)
-│   ├── dh_model.py            # Geometry of the arms
+│   ├── kinematics.py          # Place of the hand <-> angles of the arm
+│   ├── trajectory.py          # Strokes -> movement of the arm
+│   ├── dh_model.py            # The arms for the Robotics Toolbox (extra "toolbox")
 │   ├── safety.py              # Emergency stop: keys, stop button
 │   ├── backends/
 │   │   ├── base.py              # What Robot and Webots have in common
@@ -204,10 +206,11 @@ mkdocs serve
 
 ### Regenerating URDF
 
-If you modify the Webots proto file:
+If you modify the Webots proto file (a test reminds you):
 
 ```bash
-python -m pib3.tools.proto_converter
+cd pib3/resources
+python -m pib3.tools.proto_converter pib.proto pib_model.urdf
 ```
 
 ## Environment Variables

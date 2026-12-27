@@ -14,7 +14,49 @@ Existing programs keep working. What behaves differently is marked **changed**.
 - **Changed in Webots:** the arms hang down (`WebotsBackend.HOME_POSE_RAD`)
   instead of being raised in a V. The zero of `set_joint()` is unchanged.
 
-### New
+### The hand goes where you say
+
+- **`robot.move_hand("left", [-350, -200, 400])`** brings the fingertip, the
+  palm or a pencil to a place, in mm from the middle of the torso, on the real
+  robot and in Webots. `pointing="down"` says where the finger should point.
+  The arm keeps out of pib's torso and head. `robot.get_hand_position("left")`
+  tells where the hand is.
+- **`solve_ik()`** and **`forward_kinematics()`** compute the same without a
+  robot. The same question always gets the same answer, within milliseconds,
+  and an unreachable place comes with the reason.
+- The zero point and the axes are those of the pib SDK: x counts **backwards**.
+  The page *Coordinate Systems* has a picture.
+
+### Drawings
+
+- **Changed:** what pib draws looks like the picture. Webots and the arm model
+  count shoulders, upper arms and wrists in opposite directions, which pib3 did
+  not know, and it led the wrist along the lines instead of the fingertip:
+  drawings came out mirrored and distorted. The fingertip now stays within 1 mm
+  of the lines, measured in Webots.
+- **Compute saved drawings again.** pib3 warns when it reads a file from before.
+- **Changed:** pib3 finds a place for the paper where the arm reaches all of
+  it, up to 20 x 20 cm. `trajectory.metadata["paper_config"]` tells where it
+  is; with `PaperConfig(start_x=..., center_y=...)` you decide.
+- New: `PaperConfig(rotation=180)` for somebody who faces pib,
+  `IKConfig(pen_length=...)`, `trajectory.duration()`,
+  `trajectory.hand_path()`, and a `progress_callback` for
+  `generate_trajectory()`.
+
+### Pictures
+
+- **Changed:** a drawn line becomes one stroke along its middle, in one go
+  through crossings. It used to become its outline, so pib drew every line
+  twice. A filled shape still becomes its outline;
+  `ImageConfig(trace="outline")` does that with everything, as before.
+- **Changed:** pib3 finds out by itself what is drawn (`threshold="auto"`): on
+  photos with a shadow, with pale pencil lines, or light on a dark ground.
+- `ImageConfig(crop=True)` lets the drawing fill the paper, and
+  `sketch.to_image()` shows what pib is going to draw.
+- Transparent pictures, 16-bit pictures and photos of a phone held upright come
+  out right. A file that is damaged or no picture says so.
+
+### More that is new
 
 - **`robot.diagnose()` on the real robot**, and the command `pib3-diagnose`:
   prints what is wrong with the network, the motors and their power, the
@@ -35,8 +77,7 @@ Existing programs keep working. What behaves differently is marked **changed**.
 - **Joint groups** wherever joints are named: `robot.get_joints("left_arm")`,
   `robot.set_motor_settings("head", ...)`.
 - `robot.motors_powered`, `Robot(low_latency=...)`,
-  `RealRobotBackend.from_config(...)`, a `progress_callback` for
-  `generate_trajectory()`.
+  `RealRobotBackend.from_config(...)`.
 - **`robot.ros`** (`RosConnection`) for own topics and services: `subscribe`,
   `publish`, `call`. Failures raise `ServiceError`, which says whether the
   robot refused or did not answer. `subscribe_*()` return a `Subscription` that
@@ -73,6 +114,7 @@ Existing programs keep working. What behaves differently is marked **changed**.
   ends still says its last words. A program that crashes stops talking.
 - Recording works with microphones of other sample rates, has the length you
   asked for, and says so if there is no microphone.
+- An emergency stop while a sound is still being prepared counts, too.
 
 ### Webots
 
@@ -81,19 +123,44 @@ Existing programs keep working. What behaves differently is marked **changed**.
 - Two robots in one world, and `disconnect()` followed by `connect()`, work.
 - The simulated hand model works with mediapipe 1.x.
 
-### Fixed examples and documentation
+### Installation
+
+- **344 MB less.** The Robotics Toolbox and `spatialmath` are the extra
+  `toolbox` now; only `pib3.dh_model` needs them. `scipy` is no longer needed.
+- **Python 3.15 works**, except for the extra `audio`, whose `piper-tts` has no
+  release for it yet. New versions of Python are no longer locked out.
+- From 2027-02-18 on, no new installation of pib3 would have worked: its
+  settings name a licence file that is not there, which setuptools will treat
+  as an error by then. The entry is gone.
+- `pip install -U` never updated pib3 while its version number stayed the same,
+  and pip's cache could hide a new version. The page *Installation* has the
+  commands that work.
+
+### Tools
+
+- **Proto to URDF:** every joint in the URDF was turned by 1 radian, and the
+  camera was missing. The file in the package is made anew. If your program
+  adds that radian, remove it. Without arguments, `convert_proto_to_urdf()`
+  converts the pib that pib3 brings along. A comma in a proto file no longer
+  keeps the converter busy for ever.
+
+### Examples and documentation
 
 - Loops that turn the head towards something started from the last target and
   ran away, or turned the wrong way. They start from the measured position now.
-- `trajectory_playback.py` never ran. Every example and every piece of code on
-  the documentation pages is now checked by the tests.
-- The API pages, both tutorials about the robot, the quick start and the README
-  are rewritten.
+- `trajectory_playback.py` never ran. It shows the drawing as a picture and says
+  where the paper has to lie. New: `hand_positions.py`, and a list of all
+  examples.
+- Every example and every piece of code on the documentation pages is checked by
+  the tests now, and nearly all pages are rewritten.
 
-### Dependencies
+### Removed
 
-- `scipy` is named directly (it was installed by `roboticstoolbox-python`), and
-  the extra `audio` needs `piper-tts>=1.3.0`.
+Internal parts that pib3 no longer has, in case a program used them: in
+`pib3.trajectory` the URDF solver with its lists of joints (`LEFT_ARM_JOINTS`,
+...), in the robot classes `TRAJECTORY_SOURCE_LIMITS_FILE` and
+`TRAJECTORY_FRAME_LIMITS`, in `pib3.dh_model` `get_shoulder_position()`, and in
+`pib3.tools.proto_converter` the vector functions.
 
 ## 0.3.1 (2026-11-30)
 

@@ -31,7 +31,7 @@ with Robot(host="172.26.34.149") as robot:
     frame = robot.camera.get_frame()
     frame.save("what_pib_sees.jpg")
 
-    image = frame.to_numpy()          # height x width x 3, colours in the order BGR (OpenCV)
+    image = frame.to_numpy()   # height x width x 3, in OpenCV's order BGR
     print(image.shape, f"{frame.age * 1000:.0f} ms old")
 ```
 
@@ -114,7 +114,7 @@ from pib3 import AIModel, Robot
 
 with Robot(host="172.26.34.149") as robot:
     robot.ai.set_model(AIModel.HAND)
-    while robot.sleep(0.05):                          # until Ctrl+C or the emergency stop
+    while robot.sleep(0.05):   # until Ctrl+C or the emergency stop
         for hand in robot.ai.get_hand_landmarks(latest_only=True)[:1]:
             robot.set_joints(hand.finger_angles.to_joints("left"), async_=True)
 ```
@@ -125,13 +125,13 @@ with Robot(host="172.26.34.149") as robot:
 
 ```python
 robot.ai.start_model(AIModel.YOLO26S)
-robot.ai.start_model(AIModel.POSE_YOLO)       # YOLO26S keeps running
+robot.ai.start_model(AIModel.POSE_YOLO)   # YOLO26S keeps running
 
 things = robot.ai.get_detections(latest_only=True, model=AIModel.YOLO26S)
 people = robot.ai.get_poses(latest_only=True)
 
-robot.ai.stop_model(AIModel.POSE_YOLO)        # give one back
-robot.ai.stop()                               # give all back (the with-block does it, too)
+robot.ai.stop_model(AIModel.POSE_YOLO)    # give one back
+robot.ai.stop()                           # all of them (the with-block does it, too)
 ```
 
 The camera has 16 cores to share, enough for two or three models.
@@ -157,21 +157,22 @@ The camera sits in pib's **head**. When the head turns, the picture moves. So th
 import time
 from pib3 import AIModel, Joint, Robot
 
-GAIN = 8            # percent of the head's range per picture width of error
-DEAD_ZONE = 0.05    # a smaller error is good enough, the head would only tremble
+GAIN = 8           # percent of the head's range per picture width of error
+DEAD_ZONE = 0.05   # a smaller error is good enough, the head would only tremble
 
 with Robot(host="172.26.34.149") as robot:
     robot.ai.set_model(AIModel.YOLO26S)
     end = time.monotonic() + 30
     while time.monotonic() < end and robot.sleep(0.2):
-        people = [d for d in robot.ai.get_detections(latest_only=True) if d.label == "person"]
+        found = robot.ai.get_detections(latest_only=True)
+        people = [d for d in found if d.label == "person"]
         if not people:
             continue
         nearest = max(people, key=lambda d: d.bbox.area)
-        error = nearest.bbox.center[0] - 0.5              # > 0: the person is on the right
+        error = nearest.bbox.center[0] - 0.5   # > 0: the person is on the right
         if abs(error) > DEAD_ZONE:
             head = robot.get_joint(Joint.TURN_HEAD)
-            target = min(max(head + GAIN * error, 10), 90)     # larger: to the right
+            target = min(max(head + GAIN * error, 10), 90)   # larger: to the right
             robot.set_joint(Joint.TURN_HEAD, target, async_=True)
 ```
 
@@ -191,8 +192,8 @@ import pib3
 from pib3 import Joint
 
 with pib3.Webots() as sim:
-    sim.ai.set_model("recognition")             # Webots itself says what is in the picture
-    while sim.step():                           # the simulation runs on, and the camera with it
+    sim.ai.set_model("recognition")   # Webots itself says what is in the picture
+    while sim.step():                 # the simulation and its camera run on
         for thing in sim.ai.get_detections(latest_only=True)[:1]:
             error = thing.bbox.center[0] - 0.5
             head = sim.get_joint(Joint.TURN_HEAD)
@@ -244,12 +245,12 @@ The camera contains an accelerometer and a gyroscope. They deliver 100 values pe
 from pib3 import Robot
 
 def show(message):
-    a = message["linear_acceleration"]            # m/s²; at rest about 9.8 on z
-    w = message["angular_velocity"]               # rad/s
-    print(f"{a['x']:6.2f} {a['y']:6.2f} {a['z']:6.2f}   {w['x']:6.2f} {w['y']:6.2f} {w['z']:6.2f}")
+    a = message["linear_acceleration"]   # m/s²; at rest about 9.8 on z
+    w = message["angular_velocity"]      # rad/s
+    print(*(f"{part[axis]:6.2f}" for part in (a, w) for axis in "xyz"))
 
 with Robot(host="172.26.34.149") as robot:
-    with robot.subscribe_imu(show):               # ends with this block
+    with robot.subscribe_imu(show):      # ends with this block
         robot.sleep(5)
 ```
 
@@ -266,15 +267,15 @@ with Robot(host="172.26.34.149") as robot:
 ```python
 from pib3 import AIModel, parse_detection_message
 
-def on_image(jpeg):                               # the bytes of a JPEG file
+def on_image(jpeg):                     # the bytes of a JPEG file
     print(len(jpeg), "bytes")
 
-def on_result(message):                           # datatypes/DetectionArray as a dict
+def on_result(message):                 # datatypes/DetectionArray as a dict
     for found in parse_detection_message(message):
         print(type(found).__name__)
 
 images = robot.subscribe_camera_image(on_image)
-robot.start_ai_model(AIModel.YOLO26S)             # results only arrive while the model runs
+robot.start_ai_model(AIModel.YOLO26S)   # results only arrive while the model runs
 with robot.subscribe_ai_detections(AIModel.YOLO26S, on_result):
     robot.sleep(10)
 robot.stop_ai_model(AIModel.YOLO26S)

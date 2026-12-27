@@ -24,7 +24,7 @@ graph TB
         ARR --> IP
         PIL --> IP
         IP --> SK[Sketch]
-        SK --> IK[IK Solver]
+        SK --> IK[Kinematics]
         IK --> TJ[Trajectory]
     end
 
@@ -43,9 +43,10 @@ pib3/
 ├── types.py                # Joint, AIModel, Stroke, Sketch, limits of the joints
 ├── config.py               # configuration dataclasses
 ├── hand_poses.py           # HandPose presets and hand_pose()
-├── image.py                # image → sketch
-├── trajectory.py           # sketch → trajectory, inverse kinematics
-├── dh_model.py             # the arms' DH model (torso frame, tool)
+├── image.py                # picture → sketch
+├── kinematics.py           # place of the hand ↔ angles of the arm
+├── trajectory.py           # sketch → trajectory
+├── dh_model.py             # the arms for the Robotics Toolbox (extra "toolbox")
 ├── safety.py               # emergency stop: keys, Ctrl+C, all programs of a robot
 ├── backends/
 │   ├── base.py             # RobotBackend: everything both robots share
@@ -73,20 +74,20 @@ sequenceDiagram
     participant Backend
 
     User->>image.py: image_to_sketch("drawing.png")
-    image.py->>image.py: Load & grayscale
-    image.py->>image.py: Threshold & find contours
-    image.py->>image.py: Simplify & normalize
+    image.py->>image.py: What is drawn, what is paper?
+    image.py->>image.py: Middle of lines, outline of shapes
+    image.py->>image.py: Simplify, sort, scale
     image.py-->>User: Sketch
 
     User->>trajectory.py: sketch_to_trajectory(sketch)
-    trajectory.py->>trajectory.py: Map 2D → 3D points
-    trajectory.py->>trajectory.py: Solve IK for each point
-    trajectory.py->>trajectory.py: Interpolate failed points
+    trajectory.py->>trajectory.py: Way of the pen over the paper
+    trajectory.py->>kinematics.py: solve_path(way)
+    kinematics.py-->>trajectory.py: Joint angles
     trajectory.py-->>User: Trajectory
 
     User->>Backend: run_trajectory(trajectory)
-    Backend->>Backend: Convert to backend format
-    Backend->>Backend: Execute waypoints
+    Backend->>Backend: Angles as this robot's motors count them
+    Backend->>Backend: Move to the start, play the waypoints
 ```
 
 ### A motor command
@@ -132,9 +133,10 @@ Joint-space representation of robot motion:
 ```python
 @dataclass
 class Trajectory:
-    joint_names: List[str]      # 26 joint names
-    waypoints: np.ndarray       # Shape: (N, 26) in radians
-    metadata: Dict[str, Any]    # Source info, timestamps, etc.
+    joint_names: List[str]      # in a drawing: 6 of the arm, 6 of the hand
+    waypoints: np.ndarray       # shape (N, number of joints), in radians
+    metadata: Dict[str, Any]    # place of the paper, reached points, ...
+    coordinate_frame: str       # whose angles: "model", "robot" or "webots"
 ```
 
 ### Backend Interface
@@ -148,6 +150,7 @@ therefore uses the same methods on both:
 |---|---|
 | Connection | `connect`, `disconnect`, `with ... as robot` |
 | Joints | `set_joint`, `set_joints`, `set_joints_pose`, `set_joints_sequence`, `go_home`, `get_joint`, `get_joints` |
+| Hands | `move_hand`, `get_hand_position` |
 | Trajectories | `run_trajectory` |
 | Time | `sleep` |
 | Emergency stop | `stop`, `resume`, `stopped`, `enable_estop_key`, ... |
@@ -156,99 +159,51 @@ therefore uses the same methods on both:
 
 See the [Base Backend API](../api/backends/base.md) for complete documentation.
 
-## IK Solver
+## Kinematics
 
-The inverse kinematics solver converts Cartesian end-effector positions to joint angles.
-
-### Algorithm
-
-The solver uses the expert-calibrated **DH model** for each arm (from
-`pib3.dh_model`), which carries a `base` transform (torso → shoulder) and a
-`tool` transform (wrist → drawing tip). Targets are expressed in the **torso
-frame, in millimetres**, matching the expert pib-sdk.
-
-1. **Target**: Map each 2-D sketch point to a 3-D torso-frame point on the paper plane.
-2. **Solve**: roboticstoolbox `ikine_LM` (Levenberg-Marquardt) on the 6 arm joints (position-only mask).
-3. **Layered retries**: warm-start → ignore joint limits → random restarts; first success wins. This recovers reachable poses that a single limited solve would reject.
-4. **Fallback**: linearly interpolate any points that still fail.
-
-The solved joint angles are in the motor convention — **degrees map directly to
-motor commands** (no per-joint sign/offset). Validate offline with
-[`verify_ik`](../api/kinematics.md#validating-inverse-kinematics).
-
-### Kinematic Chain
-
-The DH solver actuates only the 6 arm joints; the `base` and `tool` transforms
-bracket them. Finger joints are **not** part of the chain — they stay at a fixed
-grip pose, and the drawing tip is reached via the `tool` transform.
+[`pib3.kinematics`](../api/kinematics.md) turns a place of the hand into joint
+angles and back. It needs only numpy.
 
 ```
 torso frame
-  └─ base  (torso → shoulder)
-       └─ shoulder_vertical_left
-            └─ shoulder_horizontal_left
-                 └─ upper_arm_left_rotation
-                      └─ elbow_left
-                           └─ lower_arm_left_rotation
-                                └─ wrist_left
-                                     └─ tool  (→ drawing tip = end effector)
+  └─ shoulder up/down
+       └─ shoulder sideways
+            └─ upper arm rotation
+                 └─ elbow
+                      └─ forearm rotation
+                           └─ wrist
+                                └─ fingertip, palm or pencil
 ```
 
-### Configuration
+- **The model** is the Denavit-Hartenberg table of the pib SDK. The points of the
+  hand were measured at pib's 3D model.
+- **One place** (`solve_ik`): several arm poses that are close already are improved
+  at the same time with Newton's method. Among those that get there without leaving
+  the joints' limits or touching the body, the most comfortable one wins.
+- **A path** (`solve_path`): every pose that reaches the beginning is followed along
+  the whole path. The one that gets along best is kept, so the elbow never flips
+  over in the middle of a line.
+- **Directions**: motors can count the other way round than the model. Each backend
+  knows its own (`_mirrored_arm_joints`); the real robot's are read from its stored
+  rest pose.
 
-```python
-from pib3 import IKConfig
-
-config = IKConfig(
-    max_iterations=100,   # ikine_LM iterations per attempt
-    slimit=100,           # random-restart attempts per point
-    tolerance=0.001,      # 1 mm
-)
-```
-
-## Configuration System
-
-All configurable parameters use dataclasses:
-
-```python
-@dataclass
-class TrajectoryConfig:
-    paper: PaperConfig
-    ik: IKConfig
-
-@dataclass
-class PaperConfig:  # torso frame, metres; None fields are auto-placed
-    start_x: Optional[float] = None
-    center_y: Optional[float] = None
-    height_z: Optional[float] = None
-    size: float = 0.10
-
-@dataclass
-class IKConfig:
-    max_iterations: int = 300
-    slimit: int = 100
-    tolerance: float = 0.002
-```
+The tests compare the model with the pib SDK's, and with positions measured in
+Webots.
 
 ## Error Handling
 
-The library uses a fail-soft approach:
+1. **Mistakes in a program** raise an exception at once, with a sentence that says
+   what is wrong: an unknown joint, a hand that cannot get to a place, a paper out
+   of reach.
+2. **Things that happen at a robot** (no answer, no motor current, no camera image)
+   return `False` or `None` and log a hint, once. `robot.diagnose()` collects them.
+3. **The emergency stop** raises `EmergencyStopError` for everything that would move,
+   until `robot.resume()`.
 
-1. **IK failures**: Points that fail to solve are interpolated from neighbors
-2. **Connection failures**: Clear error messages with troubleshooting hints
-3. **Invalid input**: Validated early with descriptive exceptions
+A drawing that is partly out of reach still gets a trajectory, with the closest
+poses and a warning:
 
 ```python
-# IK progress shows success/failure per point
-def on_progress(current, total, success):
-    status = "✓" if success else "✗"
-    print(f"{status} Point {current}/{total}")
-
-trajectory = pib3.sketch_to_trajectory(
-    sketch,
-    progress_callback=on_progress,
-)
-
-# Check overall success rate
-print(f"Success rate: {trajectory.metadata['success_rate']:.1%}")
+trajectory = pib3.sketch_to_trajectory(sketch)
+print(f"{trajectory.metadata['success_rate']:.0%} of the points are within reach")
 ```

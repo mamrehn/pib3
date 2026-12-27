@@ -216,8 +216,9 @@ One message of `subscribe_ai_detections()` looks like this:
  "frame_width": 1280, "frame_height": 720,
  "detections": [{"label": "person", "score": 0.92,
                  "x_min": 353, "y_min": 257, "x_max": 547, "y_max": 570,   # pixels
-                 "keypoint_names": [], "keypoint_x": [], "keypoint_y": [], "keypoint_z": [],
-                 "keypoint_score": [], "scalar_names": [], "scalar_values": []}]}
+                 "keypoint_names": [], "keypoint_x": [], "keypoint_y": [],
+                 "keypoint_z": [], "keypoint_score": [],
+                 "scalar_names": [], "scalar_values": []}]}
 ```
 
 `AIDetectionReceiver` and `parse_detection_message()` turn such messages into

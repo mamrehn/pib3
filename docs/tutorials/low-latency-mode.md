@@ -51,9 +51,10 @@ from pib3 import Robot, Joint
 
 with Robot(host="172.26.34.149") as robot:
     start = time.monotonic()
-    while robot.sleep(0.05) and time.monotonic() - start < 5:     # 20 times a second
+    while robot.sleep(0.05) and time.monotonic() - start < 5:   # 20 times a second
         t = time.monotonic() - start
-        robot.set_joint(Joint.ELBOW_LEFT, 50 + 20 * math.sin(math.pi * t), async_=True)
+        elbow = 50 + 20 * math.sin(math.pi * t)
+        robot.set_joint(Joint.ELBOW_LEFT, elbow, async_=True)
 ```
 
 - `async_=True` matters: without it every command waits until the joint has
@@ -83,7 +84,8 @@ robot.default_speed = 60                             # all without speed=
 How quickly it speeds up and brakes (150 °/s² by default) applies to all joints:
 
 ```python
-robot.configure_all_servo_channels(acceleration=8000, deceleration=8000)   # 80 deg/s²
+# 80 deg/s²
+robot.configure_all_servo_channels(acceleration=8000, deceleration=8000)
 ```
 
 pib3 changes these values only for the joints a program moves, and gives them
@@ -109,7 +111,7 @@ name keep the pin pib3 has found:
 
 ```python
 with Robot(host="172.26.34.149") as robot:
-    print(robot.discover_servo_bricklets())            # e.g. ['2cPm', '2cPQ', '2cPP']
+    print(robot.discover_servo_bricklets())   # e.g. ['2cPm', '2cPQ', '2cPP']
     robot.configure_motor_mapping({"elbow_left": ("2cPQ", 8)})
 ```
 

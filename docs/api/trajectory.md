@@ -1,227 +1,173 @@
 # Trajectory Generation
 
-Functions and classes for generating robot trajectories.
+A trajectory is a list of arm poses that the robot runs through: a drawing, or a
+movement of your own.
 
-## Overview
+```python
+import pib3
 
-Trajectory generation converts 2D sketches to 3D robot joint positions using inverse kinematics.
+trajectory = pib3.generate_trajectory("drawing.png")
+print(trajectory)
+# Trajectory(312 waypoints, 12 joints, arm=left, success=100%)
+trajectory.to_json("drawing.json")
 
-```mermaid
-graph LR
-    A[Sketch] --> B[Map to 3D]
-    B --> C[Solve IK]
-    C --> D[Interpolate]
-    D --> E[Trajectory]
+with pib3.Robot(host="172.26.34.149") as robot:       # the same with pib3.Webots()
+    robot.run_trajectory("drawing.json")
 ```
 
-## Main Function
+## Drawings
 
-### generate_trajectory
+`generate_trajectory()` does two steps at once. Take them one by one if you want
+to look at the strokes in between:
+
+```python
+import pib3
+from pib3 import IKConfig, PaperConfig, TrajectoryConfig
+
+config = TrajectoryConfig(paper=PaperConfig(size=0.15), ik=IKConfig(arm="right"))
+
+sketch = pib3.image_to_sketch("drawing.png", config.image)
+sketch.to_image().save("preview.png")
+trajectory = pib3.sketch_to_trajectory(sketch, config)
+
+print(trajectory.metadata["paper_config"])     # put the paper there
+print(trajectory.metadata["success_rate"])     # 1.0: every point is within reach
+print(f"{trajectory.duration():.0f} s")        # how long run_trajectory() needs
+```
+
+The fingertip or the pencil follows the strokes, points down as far as the arm
+can, and is lifted between strokes. Points out of reach get the closest pose and a
+warning.
+
+Pass the drawing before as `initial_q`, and the arm goes on from there without
+turning more than it needs:
+
+```python
+first = pib3.generate_trajectory("image1.png")
+second = pib3.generate_trajectory("image2.png", initial_q=first)
+```
+
+A progress display is rarely worth it, as most drawings take less than a second:
+
+```python
+def show(point, total, reached):
+    print(f"\r{point} of {total}", end="")
+
+trajectory = pib3.sketch_to_trajectory(sketch, progress_callback=show)
+```
 
 ::: pib3.generate_trajectory
-    options:
-      show_root_heading: true
-      show_source: true
-
-### Usage
-
-```python
-import pib3
-
-# Basic usage
-trajectory = pib3.generate_trajectory("drawing.png")
-trajectory.to_json("output.json")
-
-# With configuration
-from pib3 import TrajectoryConfig, PaperConfig
-config = TrajectoryConfig(
-    paper=PaperConfig(size=0.15, drawing_scale=0.9)
-)
-trajectory = pib3.generate_trajectory("drawing.png", config=config)
-
-# Save directly while generating
-trajectory = pib3.generate_trajectory("drawing.png", output_path="output.json")
-
-# Sequential trajectories: start each IK from the previous trajectory's end pose
-traj1 = pib3.generate_trajectory("image1.png")
-traj2 = pib3.generate_trajectory("image2.png", initial_q=traj1)
-```
-
----
-
-## sketch_to_trajectory
 
 ::: pib3.trajectory.sketch_to_trajectory
-    options:
-      show_root_heading: true
-      show_source: true
-
-### Usage
-
-```python
-import pib3
-
-# Step-by-step approach
-sketch = pib3.image_to_sketch("drawing.png")
-trajectory = pib3.sketch_to_trajectory(sketch)
-
-# With progress callback
-def on_progress(current, total, success):
-    print(f"Point {current}/{total}: {'OK' if success else 'FAIL'}")
-
-trajectory = pib3.sketch_to_trajectory(
-    sketch,
-    progress_callback=on_progress
-)
-
-# With custom config
-from pib3 import TrajectoryConfig
-config = TrajectoryConfig(...)
-trajectory = pib3.sketch_to_trajectory(sketch, config)
-```
 
 ---
 
-## Trajectory Class
+## Movements of your own
 
-::: pib3.trajectory.Trajectory
-    options:
-      show_root_heading: true
-      show_source: true
-      members:
-        - __init__
-        - __len__
-        - to_json
-        - from_json
-        - to_webots_format
-        - to_robot_format
-
-### Creating Trajectories
+A row for each time step, a column for each joint, angles in **radians**:
 
 ```python
 import numpy as np
-from pib3 import Trajectory
+from pib3 import Joint, Trajectory
 
-# From arrays
-joint_names = ["joint_0", "joint_1", "joint_2"]
-waypoints = np.array([
-    [0.0, 0.0, 0.0],
-    [0.1, 0.2, 0.3],
-    [0.2, 0.4, 0.6],
-])
+time = np.linspace(0, 4, 80)                   # 4 s at 20 per second
+head = 20 * np.sin(2 * np.pi * time / 4)       # 20 degrees to each side
+wrist = 25 * np.sin(2 * np.pi * time)          # faster
 
-trajectory = Trajectory(
-    joint_names=joint_names,
-    waypoints=waypoints,
-    metadata={"source": "custom"}
+wave = Trajectory(
+    joint_names=[Joint.TURN_HEAD, Joint.WRIST_RIGHT],
+    waypoints=np.radians(np.column_stack([head, wrist])),
 )
+
+with pib3.Webots() as sim:
+    sim.run_trajectory(wave, rate_hz=20)
 ```
 
-### Saving and Loading
+Joints that are not in the list stay where they are.
+
+### Whose angles are they?
+
+Motors in Webots and on the real robot
+[count some joints differently](../architecture/units.md#the-direction-of-the-joints).
+`coordinate_frame` says which way the numbers are meant:
+
+| `coordinate_frame` | The numbers are | In Webots | On the real robot |
+|--------------------|-----------------|-----------|-------------------|
+| `"webots"` (default) | those of the motors in Webots | as they are | fingers converted, arms **as they are** |
+| `"robot"` | those of the real robot's motors | converted | as they are |
+| `"model"` | those of pib3's arm model (drawings, `solve_ik`) | converted | converted if the robot needs it |
+
+!!! warning "Arm movements made in Webots"
+    With the default, the real robot gets the same numbers as Webots. Its
+    shoulders, upper arms and wrists turn the *other* way then. Play such a
+    movement slowly the first time, or use `"model"`:
+
+    ```python
+    import numpy as np
+    from pib3 import Trajectory, solve_ik
+
+    places = [[-350, -300, 400], [-350, -200, 450], [-350, -100, 400]]
+    poses = [solve_ik("left", place) for place in places]
+    trajectory = Trajectory(
+        joint_names=list(poses[0].angles),
+        waypoints=[np.radians(pose.angles_deg) for pose in poses],
+        coordinate_frame="model",
+    )
+    ```
+
+### Looking at it before the robot moves
+
+`hand_path()` tells where the hand goes, in mm (N rows of x, y, z); `validate()`
+finds angles outside a robot's limits:
+
+```python
+way = trajectory.hand_path()
+print("lowest point:", way[:, 2].min(), "mm")
+
+with pib3.Robot(host="172.26.34.149") as robot:
+    for problem in trajectory.validate(robot)[:5]:
+        print(problem)
+```
+
+---
+
+## Files
 
 ```python
 from pib3 import Trajectory
 
-# Save to JSON
 trajectory.to_json("my_trajectory.json")
-
-# Load from JSON
 loaded = Trajectory.from_json("my_trajectory.json")
-
-# Access data
-print(f"Waypoints: {len(loaded)}")
-print(f"Joints: {loaded.joint_names}")
-print(f"Metadata: {loaded.metadata}")
 ```
-
-### Format Conversion
-
-```python
-# Get waypoints in Webots format (no offset, canonical format)
-webots_waypoints = trajectory.to_webots_format()
-
-
-
-# Get waypoints in robot format (centidegrees)
-robot_waypoints = trajectory.to_robot_format()
-```
-
-!!! warning "`to_robot_format()` is a raw unit conversion"
-    It only converts radians → centidegrees; it does **not** apply the
-    per-backend finger-convention remap. For correct playback on the real robot
-    use `RealRobotBackend.run_trajectory(traj)`, which remaps finger joints
-    before sending.
-
-### JSON Format
 
 ```json
 {
-  "format_version": "1.0",
+  "format_version": "1.1",
   "unit": "radians",
-  "coordinate_frame": "webots",
-  "joint_names": ["turn_head_motor", "tilt_forward_motor", ...],
-  "waypoints": [
-    [0.1, 0.2, 0.3, ...],
-    [0.15, 0.25, 0.35, ...]
-  ],
+  "coordinate_frame": "model",
+  "joint_names": ["shoulder_vertical_left", "shoulder_horizontal_left", "..."],
+  "waypoints": [[-1.57, -0.48, "..."], [-1.57, -0.47, "..."]],
   "metadata": {
     "source": "pib3",
-    "robot_model": "pib",
-    "success_rate": 0.95,
-    "created_at": "2024-01-01T12:00:00Z"
+    "arm": "left",
+    "grip_style": "index_finger",
+    "success_rate": 1.0,
+    "paper_config": {"start_x": -0.27, "size": 0.1, "center_y": -0.44, "height_z": 0.2},
+    "created_at": "2026-12-27T12:00:00+00:00"
   }
 }
 ```
 
-### Schema Validation
+`from_json()` checks the file and says what is wrong with it. A file from a newer
+pib3 gives a warning.
 
-`Trajectory.from_json()` validates the file and raises a clear error instead of silently accepting malformed data:
-
-| Check | Failure mode |
-|-------|--------------|
-| Top level is a `dict` | `ValueError` |
-| `format_version` matches supported | warning logged |
-| `unit` equals the expected value | `ValueError` on mismatch |
-| `joint_names` is a `list[str]` | `ValueError` |
-| `waypoints` is a 2D numeric array with columns matching `len(joint_names)` | `ValueError` |
-| `metadata` is a `dict` | `ValueError` |
-
-This keeps downstream execution from failing deep inside IK or motor code with opaque `IndexError`/`KeyError` tracebacks.
+!!! note "Drawings from before pib3 0.4"
+    They are mirrored, and the fingertip was assumed 18 cm away from where it is.
+    `from_json()` warns about such a file. Compute the drawing again from the
+    picture.
 
 ---
 
-## IK Solver Details
+## Reference
 
-The inverse kinematics solver uses:
-
-- **Algorithm**: Levenberg-Marquardt via roboticstoolbox `ikine_LM`, on the
-  expert-calibrated DH model (with `base` + `tool`). Targets are solved in the
-  **torso frame, in millimetres**; the returned joint degrees map directly to
-  motor commands.
-- **Robustness**: Each point is attempted in layers (warm-start → ignore joint
-  limits → random restarts), first success wins. This recovers many poses that a
-  single limited solve would report as failures.
-- **Convergence**: Position error below `tolerance`.
-- **Fallback**: Linear interpolation for points that still fail.
-
-### Solver Parameters
-
-| Parameter | Effect |
-|-----------|--------|
-| `max_iterations` | Iterations per search attempt (`ikine_LM` ilimit). |
-| `slimit` | Random-restart attempts per point. Higher = more poses solved, slower on hard targets. |
-| `tolerance` | Position tolerance (m). Smaller = more precise, harder to converge. |
-
-### Validating the IK
-
-Before driving real motors, sanity-check the IK **offline** (no hardware) with
-[`verify_ik`](kinematics.md#validating-inverse-kinematics). It solves a
-torso-frame target, runs forward kinematics on the result, and returns the
-round-trip position error:
-
-```python
-from pib3 import verify_ik
-
-q_deg, error_mm, ok = verify_ik("left", [150, 0, 350])  # torso-frame mm
-print(ok, round(error_mm, 3), q_deg)  # expect ok=True, sub-mm error
-```
+::: pib3.trajectory.Trajectory

@@ -7,11 +7,11 @@ methods on the real robot and in Webots.
 from pib3 import AudioInput, AudioOutput, Robot, save_audio_file
 
 with Robot(host="172.26.34.149") as robot:
-    robot.speak("Hallo! Ich bin pib.")                        # the robot's own voice
-    robot.play_file("sound.wav")                              # on the robot
-    robot.play_file("sound.wav", output=AudioOutput.LOCAL)    # on your computer
+    robot.speak("Hallo! Ich bin pib.")                       # the robot's own voice
+    robot.play_file("sound.wav")                             # on the robot
+    robot.play_file("sound.wav", output=AudioOutput.LOCAL)   # on your computer
 
-    recording = robot.record_audio(duration=5.0)              # the robot's microphone
+    recording = robot.record_audio(duration=5.0)             # with its microphone
     recording = robot.record_audio(5.0, input_source=AudioInput.LOCAL)
     save_audio_file("recording.wav", recording)
     robot.play_audio(recording)
@@ -98,10 +98,10 @@ channels.
 that has no voice, pib3 generates the speech with Piper and streams it there.
 
 ```python
-robot.speak("Hallo! Wie geht es dir?")                      # German is the default
-robot.speak("Hello! How are you?", language="en")           # the robot's voice, in English
-robot.speak("Hallo!", voice="M2")                           # another voice of the robot
-robot.speak("Hello!", voice="en_US-lessac-medium")          # a Piper voice
+robot.speak("Hallo! Wie geht es dir?")               # German is the default
+robot.speak("Hello! How are you?", language="en")    # the robot's voice, in English
+robot.speak("Hallo!", voice="M2")                    # another voice of the robot
+robot.speak("Hello!", voice="en_US-lessac-medium")   # a Piper voice
 ```
 
 - **Voices of the robot:** `"F1"` to `"F5"` (female) and `"M1"` to `"M5"`

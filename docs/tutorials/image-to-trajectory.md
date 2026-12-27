@@ -1,476 +1,259 @@
 # Image to Trajectory
 
-Learn how to convert images to robot drawing trajectories.
+pib draws a picture: from the file to the moving arm.
 
 ## Objectives
 
 By the end of this tutorial, you will:
 
-- Understand the image-to-trajectory pipeline
-- Convert images to sketches (2D strokes)
-- Generate robot trajectories using inverse kinematics
-- Save and load trajectories
-- Handle different image types
+- turn a picture into strokes and look at them before the robot moves
+- put the paper where pib reaches it
+- let pib draw, in Webots and on the real robot
+- know what to change if something looks wrong
 
 ## Prerequisites
 
 - pib3 installed: `pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"`
-- A sample image to convert
+- A picture: a line drawing, writing, an icon, or a photo of a sheet of paper
 
 ---
 
 ## The Pipeline
 
-Converting an image to a robot trajectory involves three stages:
-
 ```mermaid
 graph LR
-    A[Image] --> B[Sketch]
-    B --> C[Trajectory]
-    C --> D[Execution]
-
-    A1[PNG/JPG] --> A
-    B1[2D Strokes] --> B
-    C1[3D Joint Positions] --> C
-
+    A[Picture] -->|image_to_sketch| B[Sketch: strokes on a sheet]
+    B -->|sketch_to_trajectory| C[Trajectory: joint angles]
+    C -->|run_trajectory| D[pib draws]
 ```
 
-1. **Image → Sketch**: Extract contours, simplify, normalize to 2D strokes
-2. **Sketch → Trajectory**: Map 2D points to 3D space, solve inverse kinematics
-3. **Trajectory → Execution**: Send joint positions to robot/simulator
-
----
-
-## Quick Method
-
-The simplest way to convert an image:
+If you change nothing, two lines are enough:
 
 ```python
 import pib3
 
-# One function does everything
 trajectory = pib3.generate_trajectory("my_drawing.png")
-
-# Save for later use
-trajectory.to_json("output.json")
+trajectory.to_json("my_drawing.json")
 ```
+
+The next steps do the same one by one.
 
 ---
 
-## Step-by-Step Method
-
-For more control, use the step-by-step approach:
-
-### Step 1: Load and Process Image
+## Step 1: The strokes
 
 ```python
 import pib3
 
-# Convert image to sketch (2D strokes)
 sketch = pib3.image_to_sketch("my_drawing.png")
-
-# Inspect the result
-print(f"Number of strokes: {len(sketch)}")
-print(f"Total points: {sketch.total_points()}")
-print(f"Total length: {sketch.total_length():.2f}")
-print(f"Bounding box: {sketch.bounds()}")
+print(f"{len(sketch)} strokes, {sketch.total_points()} points")
+sketch.to_image().show()                   # what pib is going to draw
 ```
 
-### Step 2: Inspect Individual Strokes
+A drawn line becomes one stroke along its middle. A filled shape becomes its
+outline. Always look at `sketch.to_image()` before you let the arm move: it is
+the quickest way to see what is missing.
+
+| Works well | Does not work |
+|------------|---------------|
+| line drawings, writing, icons, logos | photos of people or landscapes |
+| dark on light, or light on dark | lines that are hardly darker than the paper |
+| a photo that shows only the sheet | a photo with the table around the sheet: cut that off first |
+
+### If the strokes are not what you want
 
 ```python
-# Look at each stroke
-for i, stroke in enumerate(sketch):
-    print(f"Stroke {i}: {len(stroke)} points, "
-          f"length={stroke.length():.3f}, "
-          f"closed={stroke.closed}")
+from pib3 import ImageConfig, image_to_sketch
+
+# pale pencil lines: everything darker than 200 of 255 counts as drawn
+sketch = image_to_sketch("pencil.jpg", ImageConfig(threshold=200))
+
+# dust and noise: leave out what is smaller than 40 pixels around
+sketch = image_to_sketch("scan.png", ImageConfig(min_contour_length=40))
+
+# the drawing is small in a big picture: let it fill the paper
+sketch = image_to_sketch("logo.png", ImageConfig(crop=True))
 ```
 
-### Step 3: Generate Trajectory
-
-```python
-# Convert to 3D robot trajectory
-trajectory = pib3.sketch_to_trajectory(sketch)
-
-print(f"Waypoints: {len(trajectory)}")
-print(f"Success rate: {trajectory.metadata.get('success_rate', 0):.1%}")
-```
-
-### Step 4: Save the Trajectory
-
-```python
-# Save to JSON file
-trajectory.to_json("my_trajectory.json")
-
-# Load it back later
-loaded = pib3.Trajectory.from_json("my_trajectory.json")
-```
+All settings: [`ImageConfig`](../api/config.md#imageconfig). You can also
+[make or change strokes yourself](working-with-sketches.md).
 
 ---
 
-## Understanding Image Processing
-
-### What Makes a Good Input Image?
-
-| Good Images | Poor Images |
-|-------------|-------------|
-| High contrast | Low contrast |
-| Black lines on white | Grayscale gradients |
-| Simple shapes | Complex textures |
-| Clear edges | Blurry edges |
-| PNG with transparency | Compressed JPG artifacts |
-
-### Example: Processing Different Image Types
+## Step 2: The paper
 
 ```python
 import pib3
-from pib3 import ImageConfig
+from pib3 import PaperConfig, TrajectoryConfig
 
-# For a clean black-on-white drawing
-config = ImageConfig(
-    threshold=128,
-    auto_foreground=True,
-)
-sketch = pib3.image_to_sketch("clean_drawing.png", config)
+config = TrajectoryConfig(paper=PaperConfig(size=0.15))      # 15 cm x 15 cm
+trajectory = pib3.sketch_to_trajectory(sketch, config)
 
-# For a pencil sketch (lighter lines)
-config = ImageConfig(
-    threshold=200,  # More sensitive to light lines
-    simplify_tolerance=3.0,  # More smoothing
-)
-sketch = pib3.image_to_sketch("pencil_sketch.jpg", config)
-
-# For a detailed image (preserve details)
-config = ImageConfig(
-    simplify_tolerance=1.0,  # Less simplification
-    min_contour_length=5,    # Keep smaller features
-)
-sketch = pib3.image_to_sketch("detailed.png", config)
+print(trajectory)
+print(trajectory.metadata["paper_config"])
 ```
+
+```text
+Trajectory(412 waypoints, 12 joints, arm=left, success=100%)
+{'start_x': -0.295, 'size': 0.15, 'center_y': -0.44, 'height_z': 0.2, ...}
+```
+
+pib3 chooses a place where the arm draws well, and `paper_config` tells where it
+is, in meters from the middle of pib's torso. Put the real sheet there:
+
+| Value | Means |
+|-------|-------|
+| `height_z` 0.2 | the paper lies 0.2 + 0.355 = 0.555 m above the surface that pib stands on |
+| `center_y` -0.44 | its middle is 44 cm to pib's **left** (the right arm gets +0.44) |
+| `start_x` -0.295 | its far edge is 29.5 cm **in front** of pib: x counts backwards |
+
+If your table has another height, say so, and pib3 finds the place for it:
+
+```python
+config = TrajectoryConfig(paper=PaperConfig(size=0.15, height_z=0.35))
+```
+
+pib sees the drawing upright. For somebody who sits opposite, take
+`PaperConfig(rotation=180)`.
+
+!!! tip "How large, how high?"
+    Up to 20 cm x 20 cm and with the paper at `height_z` from 0.1 to 0.4, both arms
+    reach every corner. `success` in the printed trajectory tells how much of the
+    drawing is within reach.
+
+More about the axes: [Coordinate Systems](../architecture/coordinates.md).
 
 ---
 
-## Working with Different Input Formats
-
-### From File Path
+## Step 3: The arm and the pen
 
 ```python
-import pib3
+from pib3 import IKConfig, TrajectoryConfig
 
-# String path
-sketch = pib3.image_to_sketch("drawing.png")
-
-# Path object
-from pathlib import Path
-sketch = pib3.image_to_sketch(Path("images/drawing.png"))
+config = TrajectoryConfig(ik=IKConfig(arm="right", grip_style="pencil_grip"))
 ```
 
-### From NumPy Array
+| `grip_style` | What touches the paper | `pen_length` |
+|--------------|------------------------|--------------|
+| `"index_finger"` (default) | the tip of the stretched index finger | how far a pen that is fixed to the finger goes beyond its tip; without a value: no pen |
+| `"pencil_grip"` | a pencil in the fist | how far it stands out below the little finger; without a value: 0.05 (5 cm) |
 
-```python
-import numpy as np
-import pib3
+`pen_length` is in meters. Measure it at your robot: if the value is 1 cm too
+small, the pen presses 1 cm into the table.
 
-# Grayscale array (height, width)
-gray_image = np.zeros((100, 100), dtype=np.uint8)
-gray_image[25:75, 25:75] = 255  # White square
-sketch = pib3.image_to_sketch(gray_image)
-
-# RGB array (height, width, 3)
-rgb_image = np.zeros((100, 100, 3), dtype=np.uint8)
-rgb_image[25:75, 25:75] = [255, 0, 0]  # Red square
-sketch = pib3.image_to_sketch(rgb_image)
-
-# RGBA with transparency
-rgba_image = np.zeros((100, 100, 4), dtype=np.uint8)
-rgba_image[25:75, 25:75] = [0, 0, 0, 255]  # Opaque black square
-sketch = pib3.image_to_sketch(rgba_image)
-```
-
-### From PIL Image
-
-```python
-from PIL import Image
-import pib3
-
-# Open with PIL
-pil_image = Image.open("drawing.png")
-
-# Optionally process with PIL first
-pil_image = pil_image.resize((200, 200))
-pil_image = pil_image.rotate(45)
-
-# Convert to sketch
-sketch = pib3.image_to_sketch(pil_image)
-```
+pib's hand cannot point straight down everywhere. pib3 holds the finger or the
+pencil as steep as the arm allows.
 
 ---
 
-## Tracking Progress
+## Step 4: Draw
 
-For large images or slow systems, track IK solving progress:
-
-```python
-import pib3
-
-def progress_callback(current, total, success):
-    """Called for each trajectory point."""
-    percent = (current / total) * 100
-    status = "✓" if success else "✗"
-    print(f"\r[{percent:5.1f}%] Point {current}/{total} {status}", end="")
-
-sketch = pib3.image_to_sketch("complex_drawing.png")
-trajectory = pib3.sketch_to_trajectory(
-    sketch,
-    progress_callback=progress_callback
-)
-print()  # New line after progress
-```
-
----
-
-## Grip Styles
-
-The library supports two drawing grip styles:
-
-### Pencil Grip (Default)
-
-Uses a clenched fist holding a pencil, with the pencil tip near the base of the pinky. The IK solver maintains a vertical palm orientation to keep the pencil pointing down.
+First in Webots, then on the robot. It is the same call:
 
 ```python
 import pib3
 
-# Default - uses pencil grip
-trajectory = pib3.generate_trajectory("drawing.png")
-```
-
-### Index Finger
-
-Uses the extended index finger tip as the drawing tool:
-
-```python
-from pib3 import TrajectoryConfig, IKConfig
-
-config = TrajectoryConfig(
-    ik=IKConfig(grip_style="index_finger"),
-)
-trajectory = pib3.generate_trajectory("drawing.png", config=config)
-```
-
-| Grip Style | TCP Reference | Tool Offset | Orientation | Hand Pose |
-|------------|---------------|-------------|-------------|-----------|
-| `pencil_grip` (default) | Palm | ~80mm | Vertical palm enforced | Power grip (all fingers curled) |
-| `index_finger` | Index finger tip | 27mm | Not constrained | Index extended, others curled |
-
----
-
-## Complete Example
-
-```python
-"""
-Complete image-to-trajectory example.
-"""
-import pib3
-from pib3 import TrajectoryConfig, PaperConfig, ImageConfig, IKConfig
-
-# Configure all parameters
-config = TrajectoryConfig(
-    # Paper/drawing surface
-    paper=PaperConfig(
-        size=0.15,           # 15cm x 15cm
-        height_z=0.74,       # Table height in meters
-        drawing_scale=0.85,  # Use 85% of paper
-        lift_height=0.03,    # 3cm pen lift between strokes
-    ),
-    # Image processing
-    image=ImageConfig(
-        threshold=128,
-        auto_foreground=True,
-        simplify_tolerance=2.0,
-        min_contour_length=10,
-        optimize_path_order=True,  # Minimize pen travel
-    ),
-    # IK solver
-    ik=IKConfig(
-        max_iterations=150,
-        tolerance=0.002,  # 2mm position tolerance
-        arm="left",       # Use left arm
-        # grip_style="pencil_grip" is the default
-    ),
-)
-
-# Process image
-print("Loading image...")
-sketch = pib3.image_to_sketch("my_drawing.png", config.image)
-print(f"Extracted {len(sketch)} strokes with {sketch.total_points()} points")
-
-# Generate trajectory with progress
-print("\nGenerating trajectory...")
-def on_progress(current, total, success):
-    if current % 50 == 0 or current == total:
-        rate = current / total * 100
-        print(f"  Progress: {rate:.0f}%")
-
-trajectory = pib3.sketch_to_trajectory(
-    sketch,
-    config,
-    progress_callback=on_progress
-)
-
-# Show results
-print(f"\nTrajectory generated!")
-print(f"  Waypoints: {len(trajectory)}")
-print(f"  Success rate: {trajectory.metadata['success_rate']:.1%}")
-print(f"  Failed points: {trajectory.metadata['fail_count']}")
-
-# Save
-trajectory.to_json("output_trajectory.json")
-print(f"\nSaved to output_trajectory.json")
-```
-
----
-
-## Sequential Trajectories
-
-When the robot needs to draw multiple images in sequence, each new trajectory should start from the end position of the previous one. Use the `initial_q` parameter:
-
-### Basic Sequential Drawing
-
-```python
-import pib3
-
-# First trajectory starts from default pose
-traj1 = pib3.generate_trajectory("image1.png")
-
-# Second trajectory starts from where first ended
-traj2 = pib3.generate_trajectory("image2.png", initial_q=traj1)
-
-# Third trajectory continues from second
-traj3 = pib3.generate_trajectory("image3.png", initial_q=traj2)
-
-# Execute all on robot
-with pib3.Robot(host="172.26.34.149") as robot:
-    robot.run_trajectory(traj1)
-    robot.run_trajectory(traj2)
-    robot.run_trajectory(traj3)
-```
-
-### Starting from Robot's Current Position
-
-You can also start from the robot's current joint positions:
-
-```python
-import pib3
-
-with pib3.Robot(host="172.26.34.149") as robot:
-    # Get current joint positions
-    current_joints = robot.get_joints(unit="rad")
-
-    # Generate trajectory starting from current position
-    trajectory = pib3.generate_trajectory(
-        "drawing.png",
-        initial_q=current_joints
-    )
-
+with pib3.Robot(host="172.26.34.149") as robot:      # in Webots: pib3.Webots()
+    trajectory = pib3.Trajectory.from_json("my_drawing.json")
+    print(f"This takes {trajectory.duration():.0f} s")
     robot.run_trajectory(trajectory)
+    robot.go_home()
 ```
 
-### Using with Step-by-Step API
+!!! warning "Before the first drawing on the real robot"
+    - Draw in the air first: put nothing under the hand, and watch the height of
+      the fingertip.
+    - The arm swings from its rest position to the paper, from below the table if
+      it hangs there. Lift the hand first, or put the table there afterwards:
+      `robot.move_hand("left", [-350, -300, 400], speed=20)`.
+    - Keep the emergency stop within reach: <kbd>Space</kbd>, or
+      <kbd>Ctrl</kbd>+<kbd>C</kbd> in the terminal. See
+      [Safety](../getting-started/safety.md).
+
+`run_trajectory(trajectory, rate_hz=20)` plays 20 waypoints per second. Take a
+smaller number to draw more slowly.
+
+---
+
+## Several drawings in a row
+
+Tell pib3 where the arm is, and it does not turn more than it needs:
 
 ```python
 import pib3
 
-sketch1 = pib3.image_to_sketch("drawing1.png")
-sketch2 = pib3.image_to_sketch("drawing2.png")
+first = pib3.generate_trajectory("image1.png")
+second = pib3.generate_trajectory("image2.png", initial_q=first)
 
-# First trajectory
-traj1 = pib3.sketch_to_trajectory(sketch1)
-
-# Second trajectory starts from first's end position
-traj2 = pib3.sketch_to_trajectory(sketch2, initial_q=traj1)
+with pib3.Robot(host="172.26.34.149") as robot:
+    robot.run_trajectory(first)
+    input("Change the paper, then press Enter")
+    robot.run_trajectory(second)
 ```
 
-### Supported Input Types for initial_q
+---
 
-| Type | Description |
-|------|-------------|
-| `Trajectory` | Uses the last waypoint from the trajectory |
-| `np.ndarray` | Array of joint positions in radians (36 values for PIB) |
-| `dict` | Dictionary mapping joint names to radian values |
-| `None` | Default - uses fixed initial drawing pose |
+## Other sources of a picture
+
+`image_to_sketch()` and `generate_trajectory()` take a file, a PIL image or a
+NumPy array. So pib can draw what it sees:
+
+```python
+import pib3
+
+with pib3.Robot(host="172.26.34.149") as robot:
+    frame = robot.camera.get_frame()
+    picture = frame.to_numpy()[:, :, ::-1]          # from OpenCV's BGR to RGB
+    sketch = pib3.image_to_sketch(picture)
+    sketch.to_image().save("what_pib_would_draw.png")
+```
+
+---
+
+## Complete example
+
+```python
+"""pib draws a picture with a pencil in its left fist."""
+import pib3
+from pib3 import IKConfig, ImageConfig, PaperConfig, TrajectoryConfig
+
+config = TrajectoryConfig(
+    paper=PaperConfig(size=0.15, height_z=0.25),
+    image=ImageConfig(crop=True),
+    ik=IKConfig(arm="left", grip_style="pencil_grip", pen_length=0.06),
+)
+
+sketch = pib3.image_to_sketch("my_drawing.png", config.image)
+sketch.to_image().save("preview.png")
+print(f"{len(sketch)} strokes; look at preview.png")
+
+trajectory = pib3.sketch_to_trajectory(sketch, config)
+paper = trajectory.metadata["paper_config"]
+print(f"{trajectory}, {trajectory.duration():.0f} s")
+print(f"Far edge of the paper: {-100 * paper['start_x']:.0f} cm in front of pib")
+print(f"Middle of the paper: {-100 * paper['center_y']:.0f} cm to pib's left")
+trajectory.to_json("my_drawing.json")
+```
 
 ---
 
 ## Troubleshooting
 
-!!! warning "No strokes extracted from image"
-    **Cause:** Image may be inverted or threshold is wrong.
-
-    **Solution:**
-
-    ```python
-    config = ImageConfig(
-        auto_foreground=True,  # Auto-detect foreground
-        threshold=100,         # Try different values (0-255)
-    )
-    ```
-
-!!! warning "Too many small strokes"
-    **Cause:** Noise or small features being detected.
-
-    **Solution:**
-
-    ```python
-    config = ImageConfig(
-        min_contour_length=20,   # Filter small contours
-        min_contour_points=5,    # Minimum points per stroke
-        simplify_tolerance=3.0,  # More simplification
-    )
-    ```
-
-!!! warning "Strokes are too simplified"
-    **Cause:** `simplify_tolerance` is too high.
-
-    **Solution:**
-
-    ```python
-    config = ImageConfig(
-        simplify_tolerance=0.5,  # Less simplification
-    )
-    ```
-
-!!! warning "IK success rate is low"
-    **Cause:** Target positions may be outside robot reach.
-
-    **Solution:**
-
-    ```python
-    config = TrajectoryConfig(
-        paper=PaperConfig(
-            size=0.10,           # Smaller drawing area
-            drawing_scale=0.7,   # Use less of the paper
-        ),
-    )
-    ```
-
-!!! warning "RuntimeError: No successful IK solutions"
-    **Cause:** Paper position is completely outside robot reach.
-
-    **Solution:** Adjust paper position or let it auto-calculate:
-
-    ```python
-    config = TrajectoryConfig(
-        paper=PaperConfig(
-            center_y=None,  # Auto-calculate from robot reach
-        ),
-    )
-    ```
+| Problem | Reason and help |
+|---------|-----------------|
+| `ValueError: There is nothing to draw` | No line was found. Try `ImageConfig(threshold=200)`, or `min_contour_length=0` for tiny drawings. |
+| Every line is drawn twice | `trace="outline"` is set; the default `"auto"` draws lines once. |
+| A shape is drawn as a single line, or a thick line as an outline | Say what you want: `ImageConfig(trace="outline")` or `"centerline"`. |
+| Curves have corners | `ImageConfig(simplify_tolerance=0.5)`. |
+| `RuntimeError: The left arm reaches no point of the drawing` | The paper is out of reach. Leave `start_x` and `center_y` out, and pib3 chooses the place. |
+| `success` is below 100 % | Part of the paper is out of reach. Take a smaller `size` or another `height_z`. |
+| The pen is above the paper, or presses into it | Correct `height_z` by the distance, or `pen_length`. |
+| The drawing is mirrored | The file was made by pib3 before 0.4. Compute it again from the picture. |
 
 ---
 
 ## Next Steps
 
-
-- [Controlling the Robot](controlling-robot.md) - Execute on hardware
-- [Working with Sketches](working-with-sketches.md) - Modify sketches programmatically
-- [Custom Configurations](custom-configurations.md) - All configuration options
+- [Controlling the Robot](controlling-robot.md) - More about moving the arms
+- [Working with Sketches](working-with-sketches.md) - Make and change strokes in Python
+- [Custom Configurations](custom-configurations.md) - All settings

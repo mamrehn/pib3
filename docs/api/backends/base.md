@@ -126,6 +126,25 @@ More on units: [Unit Conventions](../../architecture/units.md).
 
 ---
 
+## Moving the hand to a place
+
+Instead of angles you can say where the hand shall be, in millimetres. The same
+call does the same in Webots and on the real robot, although some of their arm
+joints count in opposite directions. What the numbers mean, and how far the arms
+reach, is on the page [Kinematics](../kinematics.md).
+
+::: pib3.backends.base.RobotBackend.move_hand
+    options:
+      heading_level: 3
+      show_source: false
+
+::: pib3.backends.base.RobotBackend.get_hand_position
+    options:
+      heading_level: 3
+      show_source: false
+
+---
+
 ## Reading joints
 
 ::: pib3.backends.base.RobotBackend.get_joint

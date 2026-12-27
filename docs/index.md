@@ -1,6 +1,6 @@
 # pib3
 
-**Inverse kinematics and trajectory generation for the PIB humanoid robot.**
+**Program the humanoid robot pib in Python: motors, hands, camera, AI, speech and drawings.**
 
 <div class="grid cards" markdown>
 
@@ -8,13 +8,13 @@
 
     ---
 
-    A Python library that enables the [PIB robot](https://pib.rocks/) to draw images using its arm. Convert any image to robot arm trajectories.
+    A Python library for [pib](https://pib.rocks/), the humanoid robot from the 3D printer. The same functions control the real robot and the simulated one in Webots.
 
 -   :material-lightning-bolt:{ .lg .middle } **Quick & Easy**
 
     ---
 
-    Just three lines of code to convert an image to a trajectory and run it on your robot.
+    Three lines turn the head. Something does not work? `robot.diagnose()` says what and why.
 
 -   :material-devices:{ .lg .middle } **Multiple Backends**
 
@@ -26,7 +26,7 @@
 
     ---
 
-    Control joints using simple percentages (0-100%) instead of radians.
+    Joints from 0 to 100 percent, or a place for the hand in millimetres: pib3 computes the angles.
 
 -   :material-volume-high:{ .lg .middle } **Audio System**
 
@@ -38,9 +38,10 @@
 
 ## Features
 
-- **Image to Trajectory**: Convert any image to robot drawing trajectories
+- **Hand Positions**: Say where the hand shall be, pib3 computes the angles (inverse kinematics)
+- **Drawing**: pib draws a picture with its finger or a pencil
 - **Joint Enum**: IDE tab completion for joint names (`Joint.ELBOW_LEFT`)
-- **Percentage Control**: Use 0-100% values that work across all backends
+- **Percentage Control**: 0 to 100 percent of each joint's range, or degrees, or radians
 - **Real Robot Support**: Connect via rosbridge websocket
 - **Webots Integration**: Full simulator support
 - **Audio Playback & Recording**: Play sounds, record from microphones, text-to-speech
@@ -52,13 +53,11 @@
 import pib3
 from pib3 import Robot, Joint
 
-# Convert image to trajectory
-trajectory = pib3.generate_trajectory("drawing.png")
-
-# Execute on robot with IDE tab completion
-with Robot(host="172.26.34.149") as robot:
-    robot.set_joint(Joint.ELBOW_LEFT, 50.0)  # Use Joint enum
-    robot.run_trajectory(trajectory)
+with Robot(host="172.26.34.149") as robot:                 # or pib3.Webots()
+    robot.set_joint(Joint.TURN_HEAD, 70)                   # 0 = left, 100 = right
+    robot.move_hand("left", [-350, -200, 400], speed=30)   # a place in mm
+    robot.speak("Hallo, ich bin pib!")
+    robot.run_trajectory(pib3.generate_trajectory("drawing.png"))
 ```
 
 ## Installation
@@ -77,7 +76,7 @@ See the [Installation Guide](getting-started/installation.md) for detailed instr
 
     ---
 
-    Set up pib3 on Linux or Windows with virtual environments.
+    Set up pib3 on Windows, Linux or macOS.
 
 -   :material-rocket-launch:{ .lg .middle } **[Quick Start](getting-started/quickstart.md)**
 
@@ -97,17 +96,18 @@ See the [Installation Guide](getting-started/installation.md) for detailed instr
 
 Learn how to use pib3 effectively:
 
-- [Image to Trajectory](tutorials/image-to-trajectory.md) - Convert images to robot movements
 - [Controlling the Robot](tutorials/controlling-robot.md) - Master the joint control API
+- [Image to Trajectory](tutorials/image-to-trajectory.md) - pib draws a picture
 - [Camera, AI & IMU](tutorials/camera-ai-imu.md) - Stream camera, run AI models, read sensors
 - [Audio System](api/audio.md) - Play audio, record, text-to-speech
-- [Working with Sketches](tutorials/working-with-sketches.md) - Manipulate sketches programmatically
-- [Custom Configurations](tutorials/custom-configurations.md) - Fine-tune all parameters
+- [Working with Sketches](tutorials/working-with-sketches.md) - Shapes and texts made in Python
+- [Custom Configurations](tutorials/custom-configurations.md) - Every setting of a drawing
 
 ## API Reference
 
 - [Core Types](api/types.md) - Joint enum, Stroke, Sketch, Trajectory
 - [Configuration](api/config.md) - All configuration options
+- [Kinematics](api/kinematics.md) - Where the hand is, and which angles bring it somewhere
 - [Backends](api/backends/base.md) - Robot, Webots
 - [Audio System](api/audio.md) - Playback, recording, text-to-speech
 - [Camera & AI](tutorials/camera-ai-imu.md) - Camera streaming, AI detection, IMU sensors

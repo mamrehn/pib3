@@ -6,8 +6,8 @@ For people who work **on** pib3. If you want to use it, start with the [`example
 
 ```bash
 pip install -e ".[dev]"
-pytest                      # everything, about a minute
-pytest -n 4                 # in parallel (pip install pytest-xdist)
+pytest                      # everything, a few minutes
+pytest -n auto              # in parallel, about a minute (pip install pytest-xdist)
 pytest tests/test_safety.py # one file
 ```
 
@@ -21,10 +21,14 @@ They need neither a robot nor Webots, play no sound and open no window.
 | `test_safety.py` | Emergency stop: keys, window, `pib3-estop` |
 | `test_tinkerforge_optimization.py` | Direct control of the servos |
 | `test_webots_motion.py`, `test_webots_camera.py`, `test_sim_hands.py` | Webots: movements, camera, AI, hands |
-| `test_trajectory.py` | From a picture to joint angles |
+| `test_kinematics.py` | Where the hand is, and the angles that bring it somewhere |
+| `test_image.py` | From a picture to strokes |
+| `test_trajectory.py` | From strokes to the movement of an arm; files |
 | `test_audio.py` | Playing, recording, speech |
+| `test_proto_converter.py` | The URDF describes the same robot as the Webots proto |
 | `test_examples.py` | Every program in `examples/` runs |
 | `test_docs.py` | The code on the documentation pages and in the docstrings is valid |
+| `test_installation.py` | `pyproject.toml` names every package that pib3 needs, and pib3 works without the extras |
 
 Two helpers stand in for the hardware:
 

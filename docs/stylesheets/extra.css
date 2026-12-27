@@ -19,6 +19,12 @@
   color: var(--md-primary-bg-color);
 }
 
+/* Names of functions and settings wrap between words, never inside of one */
+.md-typeset table:not([class]) code {
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
 /* Admonition customization */
 .md-typeset .admonition.note {
   border-color: var(--md-primary-fg-color);

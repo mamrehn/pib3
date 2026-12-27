@@ -1,412 +1,190 @@
 # Custom Configurations
 
-Fine-tune all parameters for optimal results.
+Every setting of a drawing in one place, and how to keep your own for later.
 
 ## Objectives
 
 By the end of this tutorial, you will:
 
-- Understand all configuration options
-- Customize paper/drawing surface settings
-- Tune the IK solver for better results
-- Optimize image processing parameters
-- Create reusable configuration profiles
+- know which setting changes what
+- have a configuration for your table, your paper and your pen
+- save it in a file and load it again
 
 ## Prerequisites
 
-- pib3 installed: `pip install git+https://github.com/mamrehn/pib3.git`
-- Understanding of basic trajectory generation
+- pib3 installed: `pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"`
+- [Image to Trajectory](image-to-trajectory.md)
 
 ---
 
-## Configuration Overview
-
-pib3 uses four configuration classes:
+## Overview
 
 ```mermaid
 graph TD
-    A[TrajectoryConfig] --> B[PaperConfig]
-    A --> C[IKConfig]
-    A --> D[ImageConfig]
-    E[RobotConfig] --> F[Connection Settings]
+    A[TrajectoryConfig] --> B[PaperConfig<br/>where is the paper?]
+    A --> C[IKConfig<br/>which arm, which pen?]
+    A --> D[ImageConfig<br/>what counts as a line?]
 ```
 
-| Config Class | Purpose |
-|--------------|---------|
-| `TrajectoryConfig` | Main config combining all others |
-| `PaperConfig` | Drawing surface position and size |
-| `IKConfig` | Inverse kinematics solver settings |
-| `ImageConfig` | Image processing parameters |
-| `RobotConfig` | Robot connection settings |
-
----
-
-## TrajectoryConfig
-
-The main configuration that combines everything:
-
 ```python
-from pib3 import TrajectoryConfig, PaperConfig, IKConfig, ImageConfig
+from pib3 import IKConfig, ImageConfig, PaperConfig, TrajectoryConfig
 
 config = TrajectoryConfig(
-    paper=PaperConfig(...),   # Paper settings
-    ik=IKConfig(...),         # IK solver settings
-    image=ImageConfig(...),   # Image processing settings
-    point_density=0.01,       # Path interpolation density
+    paper=PaperConfig(size=0.15, height_z=0.25),
+    ik=IKConfig(arm="right", grip_style="pencil_grip", pen_length=0.06),
+    image=ImageConfig(crop=True),
 )
 ```
 
-### Point Density
-
-Controls how finely paths are interpolated:
-
-```python
-# Coarse (faster, fewer waypoints)
-config = TrajectoryConfig(point_density=0.05)
-
-# Fine (smoother, more waypoints)
-config = TrajectoryConfig(point_density=0.005)
-```
-
-Lower values = smoother motion but more waypoints.
+Leave out what you do not need: every setting has a default that works for most
+drawings.
 
 ---
 
-## PaperConfig
+## The paper
 
-Configure the drawing surface position and size:
+In **meters** from the middle of pib's torso.
+[x counts backwards](../architecture/coordinates.md#on-the-paper).
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `size` | 0.10 | width and height of the paper |
+| `height_z` | `None`: 0.2 | height of the paper; 0.2 is 55.5 cm above the surface that pib stands on |
+| `start_x` | `None`: pib3 chooses | edge that is far from pib; negative in front of it |
+| `center_y` | `None`: pib3 chooses | middle of the paper; negative to pib's left |
+| `drawing_scale` | 0.8 | share of the paper that the picture fills |
+| `lift_height` | 0.03 | how high the pen goes between strokes |
+| `rotation` | 0 | turns the picture, in degrees counter-clockwise; with 180, somebody who faces pib sees it upright |
+
+If your paper lies where it lies, measure its place and write it down:
 
 ```python
-from pib3 import PaperConfig
-
 paper = PaperConfig(
-    start_x=0.10,        # Paper front edge X position (meters)
-    size=0.12,           # Paper width/height (meters, assumes square)
-    height_z=0.74,       # Table/paper height (meters)
-    center_y=None,       # Paper center Y (None = auto-calculate)
-    drawing_scale=0.8,   # Use 80% of paper area
-    lift_height=0.03,    # Pen lift between strokes (meters)
+    size=0.14,
+    height_z=0.250,     # 60.5 cm above the surface that pib stands on
+    start_x=-0.370,     # far edge: 37 cm in front of the middle of the shoulders
+    center_y=-0.150,    # middle: 15 cm to pib's left
 )
 ```
 
-### Parameter Details
+!!! tip "Set the height with the pen itself"
+    Bring the pen above the paper with `robot.move_hand("left", [-300, -150, 280],
+    point="pencil_grip", pointing="down", speed=20)`, go down in small steps, and
+    use the z at which it touches, divided by 1000, as `height_z`.
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `start_x` | 0.10 | Distance from robot base to paper front edge |
-| `size` | 0.12 | Paper size (12cm x 12cm default) |
-| `height_z` | 0.74 | Vertical position of paper surface |
-| `center_y` | None | Left/right position (None = auto from arm reach) |
-| `drawing_scale` | 0.8 | Scale factor within paper bounds |
-| `lift_height` | 0.03 | How high to lift pen between strokes |
+---
 
-### Common Adjustments
+## The arm and the pen
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `arm` | `"left"` | `"left"` or `"right"`: pib's own left and right |
+| `grip_style` | `"index_finger"` | `"index_finger"`: the fingertip draws; `"pencil_grip"`: a pencil in the fist |
+| `pen_length` | `None` | how far the pen stands out, in meters: beyond the fingertip (`None`: no pen), or below the little finger (`None`: 0.05) |
+| `tolerance` | 0.002 | how far from its place a point still counts as reached, in meters |
+
+---
+
+## The picture
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `threshold` | `"auto"` | what counts as drawn: clearly darker than the paper; or a number from 0 (black) to 255 (white), and everything darker counts |
+| `auto_foreground` | `True` | find light lines on a dark ground, too |
+| `trace` | `"auto"` | `"centerline"`: the middle of every line; `"outline"`: the outline of everything; `"auto"`: lines by their middle, filled shapes by their outline |
+| `crop` | `False` | let the drawing fill the paper, without the empty space around it |
+| `margin` | 0.05 | empty border around the picture |
+| `simplify_tolerance` | 1.0 | how far a stroke may be from the drawn line, in pixels |
+| `min_contour_length` | 10 | leave out what is smaller, in pixels around it |
+| `min_contour_points` | 3 | leave out outlines with fewer corners |
+| `optimize_path_order` | `True` | draw what is near next |
+
+Compare settings by their picture, before any robot moves:
 
 ```python
-# Larger paper, closer to robot
-paper = PaperConfig(
-    start_x=0.08,
-    size=0.20,
-    drawing_scale=0.9,
-)
+from pib3 import ImageConfig, image_to_sketch
 
-# Smaller paper, higher table
-paper = PaperConfig(
-    size=0.10,
-    height_z=0.80,
-)
-
-# Specific position (not auto-calculated)
-paper = PaperConfig(
-    center_y=0.18,  # Fixed left/right position
-)
+for name, image in {
+    "standard": ImageConfig(),
+    "pale": ImageConfig(threshold=200),
+    "smooth": ImageConfig(simplify_tolerance=3, min_contour_length=40),
+    "outline": ImageConfig(trace="outline"),
+}.items():
+    sketch = image_to_sketch("drawing.png", image)
+    sketch.to_image().save(f"{name}.png")
+    print(f"{name}: {len(sketch)} strokes, {sketch.total_points()} points")
 ```
 
 ---
 
-## IKConfig
+## Slow and fine, or fast
 
-Tune the inverse kinematics solver (roboticstoolbox `ikine_LM` on the
-expert-calibrated DH model):
-
-```python
-from pib3 import IKConfig
-
-ik = IKConfig(
-    max_iterations=300,  # ikine_LM iterations per attempt
-    slimit=100,          # random-restart attempts per point
-    tolerance=0.002,     # Position tolerance (meters)
-    arm="left",          # Which arm to use
-)
-```
-
-### Parameter Details
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `max_iterations` | 300 | `ikine_LM` iterations per search attempt |
-| `slimit` | 100 | Random-restart attempts per point (more = more poses solved) |
-| `tolerance` | 0.002 | Success if within 2mm of target |
-| `arm` | "left" | Drawing arm ("left" or "right") |
-| `grip_style` | "index_finger" | "index_finger" or "pencil_grip" |
-
-### Tuning for Better Results
-
-```python
-# More accurate (slower)
-ik = IKConfig(
-    max_iterations=300,
-    tolerance=0.001,  # 1mm accuracy
-)
-
-# Faster (less accurate)
-ik = IKConfig(
-    max_iterations=50,
-    tolerance=0.005,  # 5mm accuracy
-)
-
-# For hard-to-reach poses: more random restarts
-ik = IKConfig(slimit=200)
-```
-
----
-
-## ImageConfig
-
-Control image processing and contour extraction:
-
-```python
-from pib3 import ImageConfig
-
-image = ImageConfig(
-    threshold=128,            # Black/white threshold (0-255)
-    auto_foreground=True,     # Auto-detect foreground color
-    simplify_tolerance=2.0,   # Douglas-Peucker simplification
-    min_contour_length=10,    # Minimum contour length (pixels)
-    min_contour_points=3,     # Minimum points per contour
-    margin=0.05,              # Border margin (normalized)
-    optimize_path_order=True, # Minimize pen travel
-)
-```
-
-### Parameter Details
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `threshold` | 128 | Pixel values below this are foreground |
-| `auto_foreground` | True | Detect minority pixels as foreground |
-| `simplify_tolerance` | 2.0 | Higher = simpler contours |
-| `min_contour_length` | 10 | Filter contours shorter than this |
-| `min_contour_points` | 3 | Minimum vertices after simplification |
-| `margin` | 0.05 | Padding from edges (5%) |
-| `optimize_path_order` | True | Reorder for efficient drawing |
-
-### Tuning for Different Images
-
-```python
-# Clean black-on-white drawings
-image = ImageConfig(
-    threshold=128,
-    auto_foreground=True,
-)
-
-# Light pencil sketches
-image = ImageConfig(
-    threshold=200,  # More sensitive
-    simplify_tolerance=3.0,
-)
-
-# Detailed images
-image = ImageConfig(
-    simplify_tolerance=0.5,
-    min_contour_length=5,
-)
-
-# Noisy images
-image = ImageConfig(
-    simplify_tolerance=4.0,
-    min_contour_length=20,
-)
-```
-
----
-
-## RobotConfig
-
-Configure robot connection (for `Robot.from_config()`):
-
-```python
-from pib3 import RobotConfig
-from pib3.backends import RealRobotBackend
-
-robot_config = RobotConfig(
-    host="172.26.34.149",
-    port=9090,
-    timeout=5.0,
-)
-
-robot = RealRobotBackend.from_config(robot_config)
-```
-
----
-
-## Complete Configuration Profiles
-
-### Profile: High Quality
-
-```python
-from pib3 import TrajectoryConfig, PaperConfig, IKConfig, ImageConfig
-
-HIGH_QUALITY = TrajectoryConfig(
-    paper=PaperConfig(
-        size=0.15,
-        drawing_scale=0.85,
-        lift_height=0.02,
-    ),
-    ik=IKConfig(
-        max_iterations=200,
-        tolerance=0.001,
-        slimit=150,
-    ),
-    image=ImageConfig(
-        simplify_tolerance=1.0,
-        min_contour_length=5,
-    ),
-    point_density=0.005,
-)
-```
-
-### Profile: Fast Preview
-
-```python
-FAST_PREVIEW = TrajectoryConfig(
-    paper=PaperConfig(
-        drawing_scale=0.9,
-    ),
-    ik=IKConfig(
-        max_iterations=50,
-        tolerance=0.005,
-        slimit=50,
-    ),
-    image=ImageConfig(
-        simplify_tolerance=4.0,
-        min_contour_length=20,
-    ),
-    point_density=0.02,
-)
-```
-
-### Profile: Small Paper
-
-```python
-SMALL_PAPER = TrajectoryConfig(
-    paper=PaperConfig(
-        size=0.08,
-        drawing_scale=0.9,
-        lift_height=0.015,
-    ),
-    ik=IKConfig(
-        max_iterations=150,
-        tolerance=0.001,
-    ),
-    point_density=0.01,
-)
-```
-
----
-
-## Saving and Loading Configurations
-
-### Using dataclasses
-
-```python
-import json
-from dataclasses import asdict
-from pib3 import TrajectoryConfig, PaperConfig
-
-# Create config
-config = TrajectoryConfig(
-    paper=PaperConfig(size=0.15),
-)
-
-# Convert to dict (for JSON)
-config_dict = {
-    "paper": asdict(config.paper),
-    "ik": asdict(config.ik),
-    "image": asdict(config.image),
-    "point_density": config.point_density,
-}
-
-# Save
-with open("my_config.json", "w") as f:
-    json.dump(config_dict, f, indent=2)
-```
-
-### Loading Config
-
-```python
-import json
-from pib3 import TrajectoryConfig, PaperConfig, IKConfig, ImageConfig
-
-with open("my_config.json") as f:
-    data = json.load(f)
-
-config = TrajectoryConfig(
-    paper=PaperConfig(**data["paper"]),
-    ik=IKConfig(**data["ik"]),
-    image=ImageConfig(**data["image"]),
-    point_density=data["point_density"],
-)
-```
-
----
-
-## Debugging Configuration Issues
-
-### Check Effective Settings
+`point_density` is the distance between two points of a stroke, as a share of the
+picture. `rate_hz` is how many points per second the arm plays:
 
 ```python
 import pib3
 from pib3 import TrajectoryConfig
 
-config = TrajectoryConfig()
+config = TrajectoryConfig(point_density=0.005)
+fine = pib3.generate_trajectory("drawing.png", config=config)
+print(f"{fine.duration(rate_hz=20):.0f} s")
 
-# Print all settings
-print("Paper Config:")
-print(f"  size: {config.paper.size}")
-print(f"  height_z: {config.paper.height_z}")
-print(f"  drawing_scale: {config.paper.drawing_scale}")
-
-print("\nIK Config:")
-print(f"  max_iterations: {config.ik.max_iterations}")
-print(f"  tolerance: {config.ik.tolerance}")
-print(f"  arm: {config.ik.arm}")
-
-print("\nImage Config:")
-print(f"  threshold: {config.image.threshold}")
-print(f"  simplify_tolerance: {config.image.simplify_tolerance}")
+with pib3.Robot(host="172.26.34.149") as robot:
+    robot.run_trajectory(fine, rate_hz=20)
 ```
 
-### Test Configuration
+---
+
+## Keep a configuration
 
 ```python
-import pib3
+import json
+from dataclasses import asdict
+from pib3 import IKConfig, ImageConfig, PaperConfig, TrajectoryConfig
 
-# Quick test with your config
-config = TrajectoryConfig(...)
 
-sketch = pib3.image_to_sketch("test.png", config.image)
-print(f"Extracted {len(sketch)} strokes")
+def save(config, path):
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(asdict(config), file, indent=2)
 
-trajectory = pib3.sketch_to_trajectory(sketch, config)
-print(f"Generated {len(trajectory)} waypoints")
-print(f"Success rate: {trajectory.metadata['success_rate']:.1%}")
+
+def load(path):
+    with open(path, encoding="utf-8") as file:
+        data = json.load(file)
+    return TrajectoryConfig(
+        paper=PaperConfig(**data["paper"]),
+        ik=IKConfig(**data["ik"]),
+        image=ImageConfig(**data["image"]),
+        point_density=data["point_density"],
+    )
+
+
+save(config, "our_table.json")
+config = load("our_table.json")
+```
+
+---
+
+## The connection to the robot
+
+`RobotConfig` holds everything that `Robot(...)` takes, for programs that talk to
+several robots:
+
+```python
+from pib3 import RobotConfig
+from pib3.backends import RealRobotBackend
+
+station_1 = RobotConfig(host="172.26.34.149", timeout=10)
+
+with RealRobotBackend.from_config(station_1) as robot:
+    robot.go_home()
 ```
 
 ---
 
 ## Next Steps
 
-- [API Reference: Configuration](../api/config.md) - Full config documentation
-- [Image to Trajectory](image-to-trajectory.md) - Apply configurations
-- [Architecture: Coordinate Systems](../architecture/coordinates.md) - Understand coordinate frames
+- [API Reference: Configuration](../api/config.md) - The same settings with the documentation from the code
+- [Image to Trajectory](image-to-trajectory.md) - Use them
+- [Coordinate Systems](../architecture/coordinates.md) - Where x, y and z go

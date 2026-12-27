@@ -17,9 +17,9 @@ Switch on "Motor current" in Cerebra, keep clear of the arms, and have the **spa
 ```python
 from pib3 import Joint, Robot
 
-with Robot(host="172.26.34.149") as robot:        # the address of your pib
-    robot.default_speed = 45                      # slowly, for the first time
-    robot.set_joint(Joint.TURN_HEAD, 70)          # 0 = left, 50 = middle, 100 = right
+with Robot(host="172.26.34.149") as robot:   # the address of your pib
+    robot.default_speed = 45                 # slowly, for the first time
+    robot.set_joint(Joint.TURN_HEAD, 70)     # 0 = left, 100 = right
     robot.set_joint(Joint.TURN_HEAD, 50)
     print("elbow:", robot.get_joint(Joint.ELBOW_LEFT), "%")
 ```
@@ -83,6 +83,26 @@ More: [Audio System](../api/audio.md).
 
 ---
 
+## Move the Hand to a Place
+
+Say where the fingertip shall be, and pib3 computes the angles of the arm:
+
+```python
+from pib3 import Joint, Robot
+
+with Robot(host="172.26.34.149") as robot:
+    robot.set_joint(Joint.INDEX_LEFT, 100)                 # stretch the finger
+    robot.move_hand("left", [-350, -200, 400], speed=30)   # mm: x, y, z
+    print(robot.get_hand_position("left"))
+```
+
+That is 35 cm in front of pib (x counts **backwards**), 20 cm to its left and
+40 cm above the middle of its torso. The same call works in Webots.
+
+More: [Kinematics](../api/kinematics.md), [Coordinate Systems](../architecture/coordinates.md).
+
+---
+
 ## Draw
 
 pib3 turns a picture (dark lines on white) into movements of the arm:
@@ -90,9 +110,12 @@ pib3 turns a picture (dark lines on white) into movements of the arm:
 ```python
 import pib3
 
-trajectory = pib3.generate_trajectory("my_drawing.png")
+sketch = pib3.image_to_sketch("my_drawing.png")
+sketch.to_image().save("preview.png")         # what pib is going to draw
+
+trajectory = pib3.sketch_to_trajectory(sketch)
+print(trajectory.metadata["paper_config"])    # where the paper has to lie
 trajectory.to_json("my_drawing.json")
-print(trajectory)
 ```
 
 Watch the drawing in Webots first, then let the real arm draw it:

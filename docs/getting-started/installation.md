@@ -1,137 +1,114 @@
 # Installation
 
-## Requirements
+You need **Python 3.11 or newer**, 64-bit, and about 450 MB of disk space.
 
-- **Python**: 3.11-3.14, 64-bit. Not 3.15 — `roboticstoolbox-python` publishes no
-  compiled wheels for it yet; its pure-Python fallback makes the IK about 25x slower.
-- **pip**: Latest version recommended
-- **Git**: Required, since the package is installed from a Git URL
+!!! tip "Which Python?"
+    Take 3.14 if you want pib3 to speak through your computer's loudspeakers: one
+    package of the extra `audio` has not been released for 3.15 yet. Everything
+    else works with 3.15, too.
 
-## Quick Install
+## Install
+
+=== "Windows"
+
+    1. Install Python from the
+       [Windows downloads page](https://www.python.org/downloads/windows/): the
+       *Windows installer (64-bit)*. Tick **"Add python.exe to PATH"**.
+    2. Install [Git for Windows](https://git-scm.com/download/win), or take the
+       [command without Git](#without-git) below.
+    3. Open a **new** PowerShell window:
+
+    ```powershell
+    mkdir $env:USERPROFILE\pib_project
+    cd $env:USERPROFILE\pib_project
+    py -m venv venv
+    .\venv\Scripts\Activate.ps1
+    pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
+    ```
+
+=== "Linux and macOS"
+
+    ```bash
+    mkdir ~/pib_project && cd ~/pib_project
+    python3 -m venv venv
+    source venv/bin/activate
+    pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
+    ```
+
+Did it work?
 
 ```bash
-pip install -U "pib3 @ git+https://github.com/mamrehn/pib3.git"
+python -c "import pib3; print('pib3', pib3.__version__)"
+```
+
+The next time, only go into the folder and activate the environment again
+(`.\venv\Scripts\Activate.ps1` or `source venv/bin/activate`).
+
+### Without Git
+
+```bash
+pip install --no-cache-dir https://github.com/mamrehn/pib3/archive/refs/heads/main.zip
 ```
 
 ---
 
-## Linux
+## Extras
+
+Motors, camera, AI on the robot, drawings and Webots need nothing else. These
+groups are optional:
+
+| Extra | Brings | You need it for |
+|-------|--------|-----------------|
+| `audio` | sounddevice, piper-tts | sound, recording and speech on **your** computer; on Linux run `sudo apt-get install libportaudio2` first |
+| `sim` | ultralytics, mediapipe | AI models that look through the simulated camera in Webots |
+| `toolbox` | roboticstoolbox-python, spatialmath-python | [the arms in the Robotics Toolbox](../api/kinematics.md#the-arms-in-the-robotics-toolbox) |
+| `dev` | pytest, ruff, mypy, ... | [developing pib3](../contributing/development.md) |
 
 ```bash
-# Create project directory
-mkdir ~/pib_project && cd ~/pib_project
-
-# Create and activate virtual environment
-python3 -m venv venv
-source venv/bin/activate
-
-# Install pib3
-pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
-
-# Verify
-python -c "import pib3; print(f'pib3 {pib3.__version__}')"
-
-# Deactivate when done
-deactivate
-```
-
-## Windows
-
-1. Install the latest **3.14.x** *Windows installer (64-bit)* from the
-   [Windows downloads page](https://www.python.org/downloads/windows/) - check
-   **"Add python.exe to PATH"**. Do not take the default 3.15 download from the
-   python.org front page; see [Windows prerequisites](https://github.com/mamrehn/pib3#windows-prerequisites).
-2. Install [Git for Windows](https://git-scm.com/download/win)
-3. Open a **new** PowerShell window:
-
-```powershell
-# Create project directory
-mkdir $env:USERPROFILE\pib_project
-cd $env:USERPROFILE\pib_project
-
-# Create and activate virtual environment (py -3.14 pins the interpreter)
-py -3.14 -m venv venv
-.\venv\Scripts\Activate.ps1
-
-# Install pib3
-pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
-
-# Verify
-python -c "import pib3; print(f'pib3 {pib3.__version__}')"
-```
-
-!!! tip "PowerShell Script Error?"
-    `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser` allows
-    your own scripts. It needs no administrator.
-
----
-
-## Installation Options
-
-Everything needed for **image processing, trajectory generation, the Webots backend and
-the real robot** is installed by default — there is no extra to add for those. Three
-optional groups exist:
-
-| Option | Dependencies | Use Case |
-|--------|--------------|----------|
-| `audio` | sounddevice, piper-tts | Local audio playback, recording and Piper text-to-speech (Linux: install PortAudio first) |
-| `sim` | ultralytics, mediapipe | Run the OAK-D-equivalent AI models on simulated Webots frames |
-| `dev` | pytest, pytest-cov, black, ruff, mypy | Development/testing |
-
-```bash
-# Local audio and text-to-speech
 pip install "pib3[audio] @ git+https://github.com/mamrehn/pib3.git"
-
-# Simulated AI perception in Webots
-pip install "pib3[sim] @ git+https://github.com/mamrehn/pib3.git"
+pip install "pib3[audio,sim] @ git+https://github.com/mamrehn/pib3.git"
 ```
 
-!!! warning "Older docs mention `[robot]`, `[image]`, `[viz]` or `[all]`"
-    Those groups no longer exist. `roslibpy` (robot) and `opencv-python` (image)
-    are core dependencies now. pip only warns about an unknown extra rather than failing,
-    so such a command appears to work while silently doing nothing extra.
+!!! warning "Older instructions mention `[robot]`, `[image]`, `[viz]` or `[all]`"
+    Those groups no longer exist; what they brought is always installed. pip only
+    warns about an unknown extra.
 
-!!! note "Headless server"
-    pib3 depends on `opencv-python`, the build with `cv2.imshow()`. On a machine without
-    a display stack, swap it: `pip uninstall -y opencv-python && pip install opencv-python-headless`.
-    Never keep both installed: they overwrite the same `cv2` module.
+!!! note "A computer without a screen"
+    pib3 uses `opencv-python`, the version that can open windows. On a server,
+    replace it: `pip uninstall -y opencv-python`, then
+    `pip install opencv-python-headless`. Never keep both: they overwrite each
+    other's files.
 
 ---
 
-## Development Installation
+## Update
 
 ```bash
-git clone https://github.com/mamrehn/pib3.git
-cd pib3
-python3 -m venv venv          # Windows: py -3.14 -m venv venv
-source venv/bin/activate      # Windows: .\venv\Scripts\Activate.ps1
-pip install -e ".[sim,dev]"
+pip uninstall -y pib3
+pip install --no-cache-dir "pib3 @ git+https://github.com/mamrehn/pib3.git"
 ```
+
+`pip install --upgrade` alone is not enough: pip keeps an installed pib3 as long
+as the version number is the same. What is new is in the
+[changelog](https://github.com/mamrehn/pib3/blob/main/CHANGELOG.md).
 
 ---
 
-## Troubleshooting
+## If it does not work
 
-| Issue | Solution |
-|-------|----------|
-| `pip: command not found` | Use `pip3` or `python3 -m pip install` |
-| `No module named 'pib3'` | Activate venv: `source venv/bin/activate` |
-| Permission errors (Linux) | Use venv or `pip install --user` |
-| `Package 'pib3' requires a different Python` | You are outside 3.11-3.14; see [Windows prerequisites](https://github.com/mamrehn/pib3#windows-prerequisites) |
-| `Cannot find command 'git'` | Install Git and reopen the terminal |
-| `Microsoft Visual C++ 14.0 or greater is required` | Wrong Python version, not a missing build tool — see [Windows prerequisites](https://github.com/mamrehn/pib3#windows-prerequisites) |
-| PowerShell script error | `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser` |
-| SSL/Certificate errors | Add `--trusted-host pypi.org --trusted-host files.pythonhosted.org` |
-| Robot connection fails | Check that rosbridge is running and reachable (no extra install needed) |
-
----
-
-## Upgrading / Uninstalling
-
-```bash
-pip install --upgrade git+https://github.com/mamrehn/pib3.git
-pip uninstall pib3
-```
+| Message | What to do |
+|---------|------------|
+| `Package 'pib3' requires a different Python` | Your Python is older than 3.11. `py --list` (Windows) or `python3 --version` shows what you have. |
+| `Cannot find command 'git'` | Take the [command without Git](#without-git), or install Git and open a new terminal. |
+| `No matching distribution found for onnxruntime` | The extra `audio` needs Python 3.14 or older. |
+| `Microsoft Visual C++ 14.0 or greater is required` | A package has no ready-made file for your Python. That happens with a 32-bit Python: `py -c "import platform; print(platform.architecture())"` must say `64bit`. |
+| `Activate.ps1 cannot be loaded because running scripts is disabled` | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then open PowerShell again. It needs no administrator. |
+| `No module named 'pib3'` | The environment is not active. Activate it, see above. |
+| `error: externally-managed-environment` | You are outside the environment `venv`. Activate it, see above. |
+| `DLL load failed while importing cv2` | Install the [Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe). |
+| `Could not install packages ... path too long` | Move the folder close to the root of the drive, such as `C:\pib`. |
+| `SSL: CERTIFICATE_VERIFY_FAILED` in a school or company | The network opens encrypted connections. Ask its administrator for the certificate, and set `PIP_CERT` to that file. |
+| The robot does not answer | `pib3-diagnose --host <address>` says why. |
 
 ---
 

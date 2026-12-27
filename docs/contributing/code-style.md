@@ -4,7 +4,7 @@ Conventions for pib3. Many people who read this code are learning to program: re
 
 ## Python Style
 
-[PEP 8](https://peps.python.org/pep-0008/), with lines of up to 100 characters.
+[PEP 8](https://peps.python.org/pep-0008/), with lines of up to 120 characters.
 
 ### Imports
 

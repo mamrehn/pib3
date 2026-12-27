@@ -231,8 +231,11 @@ joints:
     Back up the file after calibrating and copy it back after an upgrade:
 
     ```bash
-    python -c "import pib3, pathlib; print(pathlib.Path(pib3.__file__).parent / 'resources' / 'joint_limits_robot.yaml')"
+    python -c "import pib3; print(pib3.__path__[0])"
     ```
+
+    prints the folder of the package; the file is `resources/joint_limits_robot.yaml`
+    in there.
 
     The shipped defaults are the ranges the pib backend itself configures
     (all joints +-90 deg, elbow -45..+90 deg, head tilt +-45 deg), so an

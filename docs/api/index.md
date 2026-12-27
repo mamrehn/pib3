@@ -7,9 +7,11 @@ Complete API documentation for pib3.
 ```
 pib3
 ├── Core Functions
-│   ├── generate_trajectory()    # One-shot image to trajectory
-│   ├── image_to_sketch()        # Image to 2D strokes
-│   └── sketch_to_trajectory()   # 2D strokes to 3D trajectory
+│   ├── solve_ik()               # Joint angles that bring the hand to a place
+│   ├── forward_kinematics()     # Where the hand is with given angles
+│   ├── image_to_sketch()        # Picture to strokes
+│   ├── sketch_to_trajectory()   # Strokes to a movement of the arm
+│   └── generate_trajectory()    # Both at once
 │
 ├── Core Types
 │   ├── Joint                    # Enum for joint names (IDE autocomplete)
@@ -27,19 +29,15 @@ pib3
 │
 ├── Configuration
 │   ├── TrajectoryConfig         # Main configuration
-│   ├── PaperConfig              # Drawing surface settings
-│   ├── IKConfig                 # IK solver settings
-│   └── ImageConfig              # Image processing settings
+│   ├── PaperConfig              # Where the paper lies
+│   ├── IKConfig                 # Which arm draws, and with what
+│   └── ImageConfig              # What counts as a line in a picture
 │
 ├── Backends
 │   ├── Robot / RealRobotBackend # Real robot via rosbridge
 │   │   ├── robot.ai             # AI subsystem (simplified API)
 │   │   └── robot.camera         # Camera subsystem (simplified API)
 │   └── Webots / WebotsBackend   # Webots simulator
-│
-├── Kinematics
-│   ├── PibLeft / PibRight       # DH models for arm kinematics
-│   └── camera_to_base()         # Coordinate transformations
 │
 └── Hand Poses
     ├── HandPose                 # Preset hand poses (enum)
@@ -53,9 +51,12 @@ pib3
 
 | Function | Description |
 |----------|-------------|
-| [`generate_trajectory()`](trajectory.md#pib3.generate_trajectory) | Convert image directly to trajectory |
-| [`image_to_sketch()`](image.md#pib3.image.image_to_sketch) | Convert image to 2D strokes |
-| [`sketch_to_trajectory()`](trajectory.md#pib3.trajectory.sketch_to_trajectory) | Convert strokes to 3D trajectory |
+| [`move_hand()`](backends/base.md#pib3.backends.base.RobotBackend.move_hand) | Bring the hand to a place |
+| [`solve_ik()`](kinematics.md#pib3.kinematics.solve_ik) | Joint angles for a place of the hand |
+| [`forward_kinematics()`](kinematics.md#pib3.kinematics.forward_kinematics) | Place of the hand for joint angles |
+| [`image_to_sketch()`](image.md#pib3.image.image_to_sketch) | Turn a picture into strokes |
+| [`sketch_to_trajectory()`](trajectory.md#pib3.trajectory.sketch_to_trajectory) | Turn strokes into a movement of the arm |
+| [`generate_trajectory()`](trajectory.md#pib3.generate_trajectory) | Turn a picture into a movement of the arm |
 | [`play_audio()`](backends/base.md#pib3.backends.base.RobotBackend.play_audio) | Play raw audio data |
 | [`play_file()`](backends/base.md#pib3.backends.base.RobotBackend.play_file) | Play audio from WAV file |
 | [`speak()`](backends/base.md#pib3.backends.base.RobotBackend.speak) | Text-to-speech synthesis |
@@ -113,19 +114,19 @@ with Robot(host="172.26.34.149") as robot:
 
     ---
 
-    All configuration dataclasses and options
+    All settings of drawings and of the connection
 
 -   :material-image: **[Image Processing](image.md)**
 
     ---
 
-    Image to sketch conversion functions
+    From a picture to strokes
 
 -   :material-robot-industrial: **[Trajectory Generation](trajectory.md)**
 
     ---
 
-    Trajectory class and IK functions
+    Drawings and other movements of the arms
 
 -   :material-chip: **[Backends](backends/base.md)**
 
@@ -161,6 +162,6 @@ with Robot(host="172.26.34.149") as robot:
 
     ---
 
-    DH models and coordinate transformations
+    Where the hand is, and which angles bring it somewhere
 
 </div>
