@@ -327,6 +327,25 @@ def test_a_program_ends_when_webots_does(sim):
 # ==================== camera ====================
 
 
+def test_the_first_image_needs_no_step(sim):
+    """It was None, although the same program works on the robot."""
+    steps = sim._robot.steps
+    assert sim.camera.get_frame(timeout=0) is None       # nothing rendered yet, and no wait
+    assert sim._robot.steps == steps
+    assert sim.camera.get_frame().to_numpy().shape == (36, 64, 3)
+    assert sim._robot.steps == steps + 1
+
+
+def test_the_first_objects_need_no_step(sim):
+    assert sim.ai.get_detections(timeout=0) == [] and sim._robot.steps == 2
+    assert [thing.label for thing in sim.ai.get_detections(latest_only=True)] == ["ball"]
+    assert sim.camera.get_frame().frame_id == 1
+    assert sim._robot.steps == 3                         # later calls do not wait
+    sim.ai.stop()
+    sim.ai.set_model("recognition")
+    assert len(sim.ai.get_detections()) == 1
+
+
 def test_a_loop_over_frames_needs_no_step(sim):
     brightness = []
     for frame in sim.camera.frames():
@@ -335,7 +354,14 @@ def test_a_loop_over_frames_needs_no_step(sim):
             break
     assert brightness == list(range(brightness[0], brightness[0] + 5))
     assert frame.frame_id == 5 and sim.camera.get_frame() is frame      # no step in between
+    assert sim.camera.get_frame(new=True, timeout=0) is None            # nor a wait
     assert sim.camera.get_frame(new=True).frame_id == 6
+
+
+def test_two_loops_over_frames_both_get_every_image(sim):
+    video, search = sim.camera.frames(), sim.camera.frames()
+    for n in range(1, 4):
+        assert next(video).frame_id == next(search).frame_id == n
 
 
 def test_the_loop_over_frames_ends_with_webots(sim):
@@ -344,10 +370,7 @@ def test_the_loop_over_frames_ends_with_webots(sim):
 
 
 def test_drawing_on_an_image_changes_nobody_elses(sim):
-    sim.camera.get_frame()
-    sim.step()
-    frame = sim.camera.get_frame()
-    image = frame.to_numpy()
+    image = sim.camera.get_frame().to_numpy()
     image[:] = 255
     assert sim.camera.get_frame().to_numpy().max() < 255
 
@@ -459,6 +482,8 @@ def test_a_place_out_of_reach_moves_nothing(sim):
         sim.move_hand("left", [900, -200, 400])
     with pytest.raises(ValueError, match="through pib's body"):
         sim.move_hand("left", [0, 0, 300])
+    with pytest.raises(ValueError, match=r"get to \[-0.35, -0.2, 0\]: these look like metres"):
+        sim.move_hand("left", [-0.35, -0.2, -0.0])
     for wrong in (dict(arm="lft"), dict(point="nose"), dict(pointing="north"), dict(xyz_mm=[1, 2])):
         with pytest.raises(ValueError):
             sim.move_hand(**{"arm": "left", "xyz_mm": [-400, -200, 500], **wrong})

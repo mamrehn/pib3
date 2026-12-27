@@ -134,10 +134,10 @@ work in both worlds.
 ### camera
 
 ```python
-frame = sim.camera.get_frame()      # None before the first rendered image
+frame = sim.camera.get_frame()      # the image of this simulation step
 image = frame.to_numpy()            # height x width x 3, BGR, for OpenCV
 
-frame = sim.camera.get_frame(new=True)      # lets time pass until there is one
+frame = sim.camera.get_frame(new=True)      # lets time pass until there is another one
 ```
 
 Webots delivers raw pixels, so nothing is encoded or decoded: `jpeg_bytes` stays
@@ -180,22 +180,19 @@ for hand in sim.ai.get_hand_landmarks(latest_only=True):
 - Any other weights file (`"yolo26s.pt"`) can be named directly.
 - Each network runs once per rendered image, however often its results are read.
 - The robot's face, emotion, head pose and QR models have no counterpart in the
-  simulation and raise an error that says so.
+  simulation: `set_model()` returns `False`, and the log says why.
 
 **What `"recognition"` sees.** An object is reported if its Solid has
 `recognitionColors`; its `model` field becomes `det.label`. That makes it the
 right source for practising what comes *after* the detection, such as a state
 machine or a control loop.
 
-!!! warning "No result in the step in which a model was started"
-    Webots enables a sensor with the next step. Inside a `while sim.step():`
-    loop that solves itself; otherwise step first:
-
-    ```python
-    sim.ai.set_model("recognition")
-    sim.step()                       # without this the first answer is empty
-    print(sim.ai.get_detections())
-    ```
+!!! note "The first image takes a moment"
+    Webots switches a camera on with the next step. The first
+    `sim.camera.get_frame()` and the first `sim.ai.get_...()` therefore let the
+    simulation run on until there is an image, as the same calls wait for one on
+    the robot. With `timeout=0` they do not: then `get_frame()` returns `None`
+    and `get_detections()` an empty list.
 
 !!! note "What a rendered image is good for"
     A network trained with photos finds little in a world of plain shapes. That
@@ -272,9 +269,9 @@ the camera is not on the head.
 
 ```python
 with pib3.Webots() as sim:
-    sim.camera.get_frame(new=True).save("view.png")
+    sim.camera.get_frame().save("view.png")
     sim.set_joint(Joint.TURN_HEAD, 80.0)
-    sim.camera.get_frame(new=True).save("view_turned.png")
+    sim.camera.get_frame().save("view_turned.png")
 ```
 
 ---

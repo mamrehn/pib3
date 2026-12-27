@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import (
-    TYPE_CHECKING, Callable, Dict, FrozenSet, Iterable, List, Literal, Optional, Sequence, Tuple, Union,
+    TYPE_CHECKING, Callable, Dict, FrozenSet, Iterable, List, Literal, Optional, Sequence, Tuple, TypeVar, Union,
 )
 
 import numpy as np
@@ -48,7 +48,7 @@ from .audio import (
     list_audio_devices,
     get_default_audio_input_device,
     get_default_audio_output_device,
-    DEFAULT_PIPER_VOICE,
+    piper_voice,
     DEFAULT_SAMPLE_RATE,
 )
 
@@ -65,6 +65,14 @@ MotorNameType = Union[str, Joint]
 
 # One joint, a group from MOTOR_GROUPS ("left_arm"), or several of these
 JointsType = Union[MotorNameType, Iterable[MotorNameType]]
+
+# Positions by joint. To a type checker, a dict with Joint keys is no dict with
+# str keys, nor one with either.
+PositionsType = Union[Mapping[str, float], Mapping[Joint, float], Mapping[MotorNameType, float]]
+
+# ``with Robot(...) as robot``: robot is what was created. Editors take
+# robot.camera and the like from this; not all of them know typing.Self.
+_Backend = TypeVar("_Backend", bound="RobotBackend")
 
 # Spellings people actually type. Anything else raises instead of silently
 # falling back to percent, which used to turn unit="degree" into a percent
@@ -116,7 +124,12 @@ def resolve_joint_name(name: "MotorNameType", known: Sequence[str]) -> str:
     lower = text.lower()
     if lower in known:
         return lower
-    candidates = list(known) + [m.lower() for m in Joint.__members__]
+    if lower in MOTOR_GROUPS:
+        raise ValueError(
+            f"{name!r} is a group of joints, and a single one is needed here. Calls for several "
+            f"joints take groups: set_joints({{{lower!r}: 50}}), get_joints({lower!r})."
+        )
+    candidates = [*known, *(m.lower() for m in Joint.__members__), *MOTOR_GROUPS]
     close = difflib.get_close_matches(lower, candidates, n=1, cutoff=0.6)
     tip = f" Did you mean {close[0]!r}?" if close else ""
     raise ValueError(
@@ -461,7 +474,7 @@ class RobotBackend(ABC):
         """Whether this object is connected."""
         ...
 
-    def __enter__(self) -> "RobotBackend":
+    def __enter__(self: _Backend) -> _Backend:
         """Context manager entry - connect to backend."""
         self.connect()
         return self
@@ -578,6 +591,11 @@ class RobotBackend(ABC):
                 f"(e.g. speed=60), got {speed!r}."
             )
         return value
+
+    @staticmethod
+    def _centidegrees_per_second(speed: Optional[float]) -> Optional[int]:
+        """``speed`` in the servo bricklets' unit; never 0, which means full speed to them."""
+        return None if speed is None else max(1, round(speed * 100))
 
     @property
     def default_speed(self) -> Optional[float]:
@@ -737,12 +755,11 @@ class RobotBackend(ABC):
                 logger.warning("This computer cannot record audio: %s", exc)
         return self._local_recorder
 
-    def _get_tts(self, voice: Optional[str] = None) -> PiperTTS:
+    def _get_tts(self, voice: str) -> PiperTTS:
         """The engine for a voice. Kept, because loading a voice takes seconds."""
-        name = voice or DEFAULT_PIPER_VOICE
-        if name not in self._tts:
-            self._tts[name] = PiperTTS(name)
-        return self._tts[name]
+        if voice not in self._tts:
+            self._tts[voice] = PiperTTS(voice)
+        return self._tts[voice]
 
     def _play_on_local(
         self,
@@ -872,20 +889,29 @@ class RobotBackend(ABC):
         output: Optional[AudioOutput] = None,
         voice: Optional[str] = None,
         block: bool = True,
+        use_robot_tts: Optional[bool] = None,
+        language: str = "de",
     ) -> bool:
         """
         Say a text.
 
-        Uses Piper on this computer, with the German voice "Thorsten" by
-        default. Several calls speak one after the other.
+        In Webots, Piper speaks on this computer. The real robot has a voice
+        of its own, see
+        :meth:`RealRobotBackend.speak() <pib3.backends.robot.RealRobotBackend.speak>`.
+        Several calls speak one after the other.
 
         Args:
             text: Text to speak.
             output: Playback destination (LOCAL, ROBOT, LOCAL_AND_ROBOT).
                     If None, uses default for this backend.
-            voice: Piper voice model name (default: de_DE-thorsten-high).
+            voice: A Piper voice such as ``"en_US-lessac-medium"``. Without
+                one, or with the name of a voice of the real robot, ``language``
+                decides.
             block: If True, wait until the text has been spoken. If False,
                 return at once and speak in the background.
+            use_robot_tts: Means something only on the real robot.
+            language: Language of the text, ``"de"`` or ``"en"``. For others
+                name a ``voice``.
 
         Returns:
             True if speech was played successfully; with ``block=False``
@@ -893,11 +919,12 @@ class RobotBackend(ABC):
 
         Examples:
             >>> robot.speak("Hallo, ich bin pib!")
-            >>> robot.speak("Hello world", voice="en_US-lessac-medium")
+            >>> robot.speak("Hello world!", language="en")
+            >>> robot.speak("Hello world!", voice="en_US-lessac-medium")
         """
         destination = self._resolve_output(output)
         return self._speak_in_turn(
-            lambda: self._speak_with_piper(text, destination, voice), text, block)
+            lambda: self._speak_with_piper(text, destination, voice, language), text, block)
 
     def _speak_in_turn(self, job: Callable[[], bool], text: str, block: bool) -> bool:
         """Run ``job`` after the speech that was asked for earlier."""
@@ -915,10 +942,10 @@ class RobotBackend(ABC):
         return bool(result and result[0])
 
     def _speak_with_piper(self, text: str, output: AudioOutput,
-                          voice: Optional[str] = None) -> bool:
+                          voice: Optional[str] = None, language: str = "de") -> bool:
         """Speak with Piper on this computer and play it on ``output``."""
         try:
-            tts = self._get_tts(voice)
+            tts = self._get_tts(piper_voice(voice, language))
             rate = tts.sample_rate               # the voice's own, best quality
             audio = tts.synthesize(text, sample_rate=rate)
         except Exception as exc:
@@ -1408,9 +1435,10 @@ class RobotBackend(ABC):
                  "This robot does not tell how its arm is bent, so move_hand() cannot check whether "
                  "the arm gets past pib's body. Begin slowly, and keep the emergency stop at hand.")
         solution = solve_ik(arm, target, tool, pointing, start=start)
+        place = "[" + ", ".join(f"{value:g}" for value in np.round(target, 2) + 0.0) + "]"
         if not solution:
             raise ValueError(
-                f"The {arm} hand cannot get to {np.round(target).astype(int).tolist()}: {solution.reason}. "
+                f"The {arm} hand cannot get to {place}: {solution.reason}. "
                 "(mm from the middle of the torso; x counts backwards, so a place in front of pib "
                 "has a negative x.)"
             )
@@ -1418,7 +1446,7 @@ class RobotBackend(ABC):
             arm, np.radians(start), np.radians(solution.angles_deg), tool
         )[0]:
             raise ValueError(
-                f"On the direct way to {np.round(target).astype(int).tolist()} the {arm} arm would go "
+                f"On the direct way to {place} the {arm} arm would go "
                 "through pib's body. Move the hand to a place in front of pib or beside it first."
             )
         mirrored = self._mirrored_arm_joints()
@@ -1909,7 +1937,7 @@ class RobotBackend(ABC):
 
     def set_joints(
         self,
-        positions: Dict[MotorNameType, float],
+        positions: PositionsType,
         unit: UnitType = "percent",
         async_: bool = False,
         timeout: Optional[float] = None,
@@ -1924,7 +1952,9 @@ class RobotBackend(ABC):
 
         Args:
             positions: Dict mapping joints (Joint enum or motor name) to
-                positions. Out-of-range values are clamped to the limit.
+                positions. Out-of-range values are clamped to the limit. A
+                group such as ``"left_hand"`` stands for all its joints; what
+                you say about one of them separately counts for that one.
             unit: ``"percent"`` (default), ``"deg"`` or ``"rad"``.
             async_: If True, return right after sending. If False (default),
                 wait until all joints arrive.
@@ -1951,6 +1981,7 @@ class RobotBackend(ABC):
             ... })  # waits for completion
             >>> backend.set_joints({Joint.ELBOW_LEFT: -30.0}, unit="deg")
             >>> backend.set_joints({Joint.ELBOW_LEFT: 50.0}, speed=45.0)  # slow
+            >>> backend.set_joints({"left_hand": 0, Joint.INDEX_LEFT: 100})  # point at something
         """
         if isinstance(positions, HandPose):
             raise TypeError(
@@ -1968,15 +1999,18 @@ class RobotBackend(ABC):
 
         unit = normalize_unit(unit)
         requested: Dict[str, float] = {}
+        single: Dict[str, float] = {}
         for key, value in positions.items():
-            name = self._resolve_joint_name(key)
-            requested[name] = _check_number(f"position of {name}", value)
+            names = self._resolve_joint_names([key])
+            value = _check_number(f"position of {names[0] if len(names) == 1 else key}", value)
+            (single if len(names) == 1 else requested).update(dict.fromkeys(names, value))
+        requested.update(single)
         speed = self._resolve_speed(speed)
 
         radians = {name: self._to_radians(name, pos, unit) for name, pos in requested.items()}
         targets, clamped = self._clamp_to_limits(radians, requested, unit)
 
-        velocity_centideg = round(speed * 100) if speed is not None else None
+        velocity_centideg = self._centidegrees_per_second(speed)
         self._ensure_connected("set_joints()")
         self._ensure_not_stopped("set_joints()")
         self._arm_safety()          # this program moves the robot from now on
@@ -2048,7 +2082,7 @@ class RobotBackend(ABC):
 
     def set_joints_sequence(
         self,
-        sequence: Sequence[Dict[MotorNameType, float]],
+        sequence: Iterable[PositionsType],
         unit: UnitType = "percent",
         rate_hz: float = 20.0,
         progress_callback: Optional[Callable[[int, int], None]] = None,
@@ -2258,21 +2292,15 @@ class RobotBackend(ABC):
         self._ensure_not_stopped("run_trajectory()")
 
         # Unknown joints would be left out without a word.
-        for name in trajectory.joint_names:
-            self._resolve_joint_name(name)
+        joint_names = [self._resolve_joint_name(name) for name in trajectory.joint_names]
         if not len(trajectory):
             logger.warning("The trajectory has no waypoints: nothing to play.")
             return True
 
         # The angles as this robot's motors count them, then in its own format.
         backend_radians = self._trajectory_to_backend_radians(
-            trajectory.joint_names,
-            trajectory.waypoints,
-            source_frame=trajectory.coordinate_frame,
-        )
-        backend_radians, n_clamped = self._clamp_waypoints(
-            trajectory.joint_names, backend_radians
-        )
+            joint_names, trajectory.waypoints, source_frame=trajectory.coordinate_frame)
+        backend_radians, n_clamped = self._clamp_waypoints(joint_names, backend_radians)
         if n_clamped:
             logger.warning(
                 "%d trajectory values were outside the joint limits and were "
@@ -2282,18 +2310,13 @@ class RobotBackend(ABC):
         if approach_speed is None:
             approach_speed = self._not_above_default(self.DEFAULT_APPROACH_SPEED)
         if approach_speed and approach_speed > 0:
-            self._approach_start(trajectory.joint_names, backend_radians[0], approach_speed)
+            self._approach_start(joint_names, backend_radians[0], approach_speed)
             if self._stopped:
                 return False
 
         waypoints = self._to_backend_format(backend_radians)
 
-        return self._execute_waypoints(
-            trajectory.joint_names,
-            waypoints,
-            rate_hz,
-            progress_callback,
-        )
+        return self._execute_waypoints(joint_names, waypoints, rate_hz, progress_callback)
 
     def _approach_start(self, joint_names: Sequence[str], first: np.ndarray,
                         speed: float) -> bool:

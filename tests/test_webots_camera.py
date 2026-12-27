@@ -132,6 +132,10 @@ class FakeBackend:
     def advance(self, dt=0.032):
         self._robot.time += dt
 
+    def step(self):
+        self.advance()
+        return True
+
 
 def bgra_bytes(width, height, b, g, r, a=255):
     """A solid-colour BGRA buffer, the layout Webots' getImage() returns."""
@@ -422,13 +426,23 @@ def test_recognition_enable_uses_timestep_once():
     assert device.recognition_enabled_with == "untouched", "must not re-enable"
 
 
-def test_missing_recognition_node_is_reported_not_raised():
+def test_missing_recognition_node_is_reported_not_raised(caplog):
     device = FakeCameraDevice(64, 64, bgra_bytes(64, 64, 0, 0, 0))
     device.has_recognition_flag = False
     ai = WebotsAISubsystem(FakeBackend(device))
 
     assert ai.set_model(RECOGNITION_MODEL) is False
-    assert ai.get_detections() == []
+    assert ai.get_detections() == [] == ai.get_detections()
+    assert caplog.text.count("no Recognition child") == 1        # not once per image
+
+
+def test_a_robot_without_a_camera_says_so_once(caplog):
+    backend = FakeBackend()
+    backend._robot.getDevice = lambda name: None
+    camera = WebotsCameraSubsystem(backend)
+    assert [camera.get_frame() for _ in range(3)] == [None] * 3 and camera.width == 0
+    assert caplog.text.count("No Webots device named 'camera'") == 1
+    assert backend._robot.time == 0                              # nothing to wait for
 
 
 def test_hand_and_pose_are_empty_in_simulation():

@@ -46,10 +46,9 @@ DEAD_ZONE = 0.02     # in image units: ignore sub-2 % errors or the head jitters
 def main():
     with pib3.Webots() as sim:
         # --- 1. a single image ---------------------------------------
-        # new=True lets the simulation run until the camera has delivered an
-        # image. Without it the very first call returns None: Webots needs a
-        # step after switching a camera on.
-        frame = sim.camera.get_frame(new=True)
+        # The first call switches the camera on and lets the simulation run
+        # until it has delivered an image.
+        frame = sim.camera.get_frame()
         img = frame.to_numpy()                   # HxWx3, BGR — OpenCV order
         print(f"frame {frame.frame_id}: {img.shape[1]}x{img.shape[0]}")
         frame.save("view.png")

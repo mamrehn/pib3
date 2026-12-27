@@ -118,7 +118,7 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-pib3 = ["resources/*.urdf", "resources/*.proto", "resources/*.yaml", "resources/stl/*.stl"]
+pib3 = ["py.typed", "resources/*.urdf", "resources/*.proto", "resources/*.yaml", "resources/stl/*.stl"]
 
 [tool.ruff]
 line-length = 88

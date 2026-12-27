@@ -79,6 +79,7 @@ class Camera:
     def __init__(self, robot):
         self.robot = robot
         self.enabled_at = None
+        self.recognizes_since = None
         self.ball = 20.0
 
     def enable(self, period):
@@ -102,12 +103,14 @@ class Camera:
         return True
 
     def recognitionEnable(self, period):
-        pass
+        self.recognizes_since = self.robot.steps
 
     def recognitionDisable(self):
-        pass
+        self.recognizes_since = None
 
     def getRecognitionObjects(self):
+        if self.recognizes_since in (None, self.robot.steps):
+            return []                                    # as Webots until the next step
         head = math.degrees(self.robot.devices["head_horizontal"].sensor.value)
         x = 0.5 + (self.ball - head) / self.FIELD_OF_VIEW
         if not 0.0 <= x <= 1.0:

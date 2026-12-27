@@ -36,7 +36,8 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from collections import deque
+from typing import Any, Callable, Deque, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -414,6 +415,7 @@ class StopButton:
         self._lock = threading.Lock()
         self._ready = threading.Event()
         self._failed: Optional[str] = None
+        self._warnings: Deque[str] = deque(maxlen=100)     # the last lines the window printed
 
     @property
     def running(self) -> bool:
@@ -443,11 +445,18 @@ class StopButton:
         try:
             self._proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, bufsize=1, **kwargs,
+                stderr=subprocess.PIPE, text=True, bufsize=1,
+                # A reason may hold any character, whatever this system's encoding is.
+                encoding="utf-8", errors="replace",
+                env=dict(os.environ, PYTHONIOENCODING="utf-8"), **kwargs,
             )
         except OSError as exc:
             self._failed = str(exc)
             return False
+        # Somebody has to read them: the window would hang once the pipe is full.
+        self._reader = threading.Thread(target=self._warnings.extend, args=(self._proc.stderr,),
+                                        name="pib3-stop-button-warnings", daemon=True)
+        self._reader.start()
         threading.Thread(target=self._read_loop, name="pib3-stop-button",
                          daemon=True).start()
         if not wait:
@@ -486,11 +495,8 @@ class StopButton:
                 self._failed = word[5:].strip() or "the window could not open"
                 self._ready.set()
         if not self._ready.is_set():
-            err = ""
-            try:
-                err = proc.stderr.read() or ""
-            except Exception:
-                pass
+            self._reader.join(timeout=1.0)
+            err = "".join(self._warnings)
             last = err.strip().splitlines()[-1:] or [""]
             reason = last[0] or "the window process ended"
             if "xcb" in err and "sequence number" in err:
@@ -549,22 +555,36 @@ SERVO_V2_DEVICE_ID = 2157
 SERVO_V2_CHANNELS = 10
 
 
-def estop_message(source: str) -> Dict[str, str]:
-    """A stop request for :data:`ESTOP_TOPIC`, naming who sends it."""
-    return {"data": json.dumps({"action": "stop", "source": source, "time": time.time()})}
+def estop_message(source: str, sender: str = "") -> Dict[str, str]:
+    """A stop request for :data:`ESTOP_TOPIC`, naming who sends it.
 
-def parse_estop_message(message: dict) -> Optional[str]:
-    """Return the source of a stop request, or None if it is not one."""
+    ``sender`` is any text by which a program knows its own message again:
+    the robot sends it to everybody who listens, the sender included.
+    """
+    return {"data": json.dumps(
+        {"action": "stop", "source": source, "sender": sender, "time": time.time()})}
+
+
+def _estop_data(message: dict) -> Dict[str, Any]:
     raw = message.get("data") if isinstance(message, dict) else None
     try:
         data = json.loads(raw) if isinstance(raw, str) and raw else {}
     except ValueError:
         data = {}
-    if not isinstance(data, dict):
-        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def parse_estop_message(message: dict) -> Optional[str]:
+    """Return the source of a stop request, or None if it is not one."""
+    data = _estop_data(message)
     if str(data.get("action", "stop")).lower() != "stop":
         return None
     return str(data.get("source") or "remote")
+
+
+def estop_sender(message: dict) -> str:
+    """The ``sender`` of a stop request; empty if it names none."""
+    return str(_estop_data(message).get("sender") or "")
 
 
 def freeze_servo(servo, channel: int, relax: bool = False) -> bool:

@@ -31,6 +31,7 @@ from pib3.backends.audio import (
     save_audio_file,
     to_int16,
 )
+from pib3.backends.hints import reset_hints
 
 from .fake_robot import wait_until
 
@@ -164,6 +165,14 @@ def test_large_floats_and_whole_numbers_are_samples_already():
     assert list(to_int16(np.array([100.4, -2000.0]))) == [100, -2000]
     assert list(to_int16([1, 2, 40000])) == [1, 2, 32767]
     assert list(to_int16(b"\x01\x00\xff\xff")) == [1, -1]
+
+
+def test_samples_of_8_and_32_bits_are_converted():
+    """As scipy and soundfile read such files; 32 bits were clipped to loud noise."""
+    assert list(to_int16(np.array([0, 1 << 30, -(1 << 31)], np.int32))) == [0, 16384, -32768]
+    assert list(to_int16(np.array([128, 192, 0], np.uint8))) == [0, 16384, -32768]
+    loud = np.full(3, 30000, np.int32)
+    assert list(to_int16(loud + loud)) == [32767] * 3, "two sounds added up are still 16-bit samples"
 
 
 def test_stereo_is_mixed_either_way_round():
@@ -430,6 +439,17 @@ def test_voices_are_loaded_once_each(sound, piper):
     for voice in (None, "en_US-lessac-medium", None, "en_US-lessac-medium"):
         sim.speak("x", voice=voice)
     assert FakePiper.made == ["de_DE-thorsten-high", "en_US-lessac-medium"]
+
+
+def test_a_program_for_the_robot_speaks_in_webots_too(sound, piper, caplog):
+    """language=, use_robot_tts= and the robot's voices were errors there."""
+    reset_hints()
+    sim = Webots()
+    assert sim.speak("Hello.", language="en", voice="M1") and sim.speak("Hallo.", voice="F3")
+    assert sim.speak("Hello.", use_robot_tts=True, language="EN-us")
+    assert sim.speak("Bonjour.", voice="fr_FR-siwis-medium", language="fr") and not caplog.text
+    assert FakePiper.made == ["en_US-lessac-medium", "de_DE-thorsten-high", "fr_FR-siwis-medium"]
+    assert sim.speak("Bonjour.", language="fr") and "Name one with voice=" in caplog.text
 
 
 def test_stop_audio_drops_waiting_speech(sound, piper):

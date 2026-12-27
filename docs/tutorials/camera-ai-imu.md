@@ -213,8 +213,7 @@ with pib3.Webots() as sim:
 !!! warning "A loop needs `sim.step()`"
     Without a step no time passes in the simulation: the camera returns the
     same image forever. `sim.step()` returns `False` when Webots closes, so it
-    fits as the condition of the loop. The first result also needs a step
-    after `set_model()`.
+    fits as the condition of the loop.
 
 !!! note "Things must be recognizable"
     Webots reports only solids with `recognitionColors`. Their `model` becomes

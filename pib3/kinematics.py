@@ -26,7 +26,7 @@ Examples:
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -620,7 +620,9 @@ def _solve(arm, target, tool, pointing=None, start=None, tolerance_mm=1.0) -> IK
     else:
         nearest = int(np.argmin(np.where(reached & blocked, -1.0, error)))
         best, off = q[nearest], error[nearest]
-        if reached[nearest]:
+        if np.abs(target).max() < 2.0:
+            reason = "these look like metres, but pib3 counts in millimetres"
+        elif reached[nearest]:
             reason = "the arm would have to go through pib's body"
         else:
             reason = f"out of the {arm} arm's reach: {off:.0f} mm are missing"
@@ -636,7 +638,16 @@ def _solve(arm, target, tool, pointing=None, start=None, tolerance_mm=1.0) -> IK
     )
 
 
-def solve_path(arm, targets, tool, pointing=None, start=None, tolerance_mm=1.0, spacing_mm=5.0, progress=None):
+def solve_path(
+    arm: str,
+    targets: Union[Sequence[Sequence[float]], np.ndarray],
+    tool: Tool,
+    pointing: Optional[np.ndarray] = None,
+    start: Optional[np.ndarray] = None,
+    tolerance_mm: float = 1.0,
+    spacing_mm: float = 5.0,
+    progress: Optional[Callable[[int, bool], None]] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
     """Joint angles (N, 6) in radians that lead the tool along N places (mm).
 
     Follows the path with every arm pose that reaches its beginning, and keeps

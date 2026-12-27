@@ -66,6 +66,7 @@ returns recordings like that. It accepts what numpy code usually produces:
 
 - `int16` arrays, lists of whole numbers and `bytes` are samples already,
 - floats from -1.0 to 1.0 are scaled to the full range,
+- arrays read from 8- or 32-bit files (`uint8`, `int32`) are converted,
 - stereo arrays `(samples, 2)` are mixed to mono,
 - any `sample_rate=`; pib3 converts it for the device.
 
@@ -99,18 +100,18 @@ that has no voice, pib3 generates the speech with Piper and streams it there.
 
 ```python
 robot.speak("Hallo! Wie geht es dir?")               # German is the default
-robot.speak("Hello! How are you?", language="en")    # the robot's voice, in English
+robot.speak("Hello! How are you?", language="en")    # an English voice
 robot.speak("Hallo!", voice="M2")                    # another voice of the robot
 robot.speak("Hello!", voice="en_US-lessac-medium")   # a Piper voice
 ```
 
 - **Voices of the robot:** `"F1"` to `"F5"` (female) and `"M1"` to `"M5"`
-  (male), only on the real robot. `language=` is the language of the text.
+  (male). In Webots, Piper's usual voice for the `language` takes their place.
 - **Voices of Piper:** any name from
-  [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices). The
-  default is `"de_DE-thorsten-high"`. The language is part of the voice. A voice
-  is downloaded on first use (20 to 110 MB) and kept in
-  `~/.cache/pib3/piper_models/`.
+  [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices). Without
+  a name, `"de_DE-thorsten-high"` speaks German and `"en_US-lessac-medium"`
+  English. For other languages, name a voice. It is downloaded on first use (20
+  to 110 MB) and kept in `~/.cache/pib3/piper_models/`.
 - **`use_robot_tts=True`** (real robot) allows only the robot's voice, `False`
   only Piper. Without it, pib3 picks the one that suits `output` and `voice`,
   and takes the other if that fails.

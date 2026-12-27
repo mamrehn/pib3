@@ -50,7 +50,9 @@ Existing programs keep working. What behaves differently is marked **changed**.
   twice. A filled shape still becomes its outline;
   `ImageConfig(trace="outline")` does that with everything, as before.
 - **Changed:** pib3 finds out by itself what is drawn (`threshold="auto"`): on
-  photos with a shadow, with pale pencil lines, or light on a dark ground.
+  photos with a shadow, with pale pencil lines, or light on a dark ground, in a
+  frame, and right up to the border of the picture. If a photo shows the table
+  around the sheet, the table is left out.
 - `ImageConfig(crop=True)` lets the drawing fill the paper, and
   `sketch.to_image()` shows what pib is going to draw.
 - Transparent pictures, 16-bit pictures and photos of a phone held upright come
@@ -73,9 +75,15 @@ Existing programs keep working. What behaves differently is marked **changed**.
   `hand.get_keypoint("thumb_tip")`); `FingerAngles.to_joints()`
   turns the angles of a seen hand into positions for pib's fingers.
 - **Sound:** `robot.stop_audio()`, `robot.set_volume(percent)`, and the voices
-  of the robot, `speak(..., voice="F2")`.
-- **Joint groups** wherever joints are named: `robot.get_joints("left_arm")`,
-  `robot.set_motor_settings("head", ...)`.
+  of the robot, `speak(..., voice="F2")`. In Webots `speak()` takes the same
+  arguments now; `language="en"` was an error there.
+- **Editors know what `robot` is** after `with Robot(...) as robot:`. VS Code,
+  PyCharm and Thonny suggest `robot.camera`, `robot.ai` and `sim.step()`, which
+  they did not before. pib3 comes with its type annotations (`py.typed`).
+- **Joint groups** wherever several joints are named:
+  `robot.get_joints("left_arm")`, `robot.set_motor_settings("head", ...)`, and
+  `robot.set_joints({"left_hand": 0, Joint.INDEX_LEFT: 100})` points at
+  something.
 - `robot.motors_powered`, `Robot(low_latency=...)`,
   `RealRobotBackend.from_config(...)`.
 - **`robot.ros`** (`RosConnection`) for own topics and services: `subscribe`,
@@ -106,6 +114,20 @@ Existing programs keep working. What behaves differently is marked **changed**.
 - `set_motor_settings()` changes only the settings you name. It used to
   overwrite the others with defaults, or with zeros.
 - If the motors have no power, the first movement says so and names the switch.
+- `run_trajectory()` left out joints that were named as in programs
+  (`"turn_head"`, `"ELBOW_LEFT"`), without a word. It takes the same names as
+  `set_joint()` now.
+- A speed close to 0, such as `speed=0.004`, was rounded to 0, and the servos
+  take 0 for "as fast as possible".
+- `discover_servo_bricklets()` no longer switches a program from
+  `motor_mode="ros"` to direct control.
+
+### Emergency stop
+
+- `robot.stop()` directly followed by `robot.resume()` works. The robot sends
+  a program its own stop message back, and that stopped it again.
+- The STOP window shows every reason, whatever characters it has, and cannot
+  hang because of warnings that its window system prints.
 
 ### Real robot: sound
 
@@ -115,12 +137,19 @@ Existing programs keep working. What behaves differently is marked **changed**.
 - Recording works with microphones of other sample rates, has the length you
   asked for, and says so if there is no microphone.
 - An emergency stop while a sound is still being prepared counts, too.
+- Arrays read from 8- and 32-bit sound files play correctly. 32 bits turned
+  into loud noise.
+- A robot without a voice of its own reads an English text (`language="en"`)
+  with an English voice, not with a German one.
 
 ### Webots
 
 - Worlds that were saved with moved joints work: positions are absolute again,
   and left and right are no longer mirrored.
 - Two robots in one world, and `disconnect()` followed by `connect()`, work.
+- The first `sim.camera.get_frame()` and the first `sim.ai.get_detections()`
+  wait for an image, as on the robot. They returned `None` and nothing unless
+  the program had called `sim.step()` before.
 - The simulated hand model works with mediapipe 1.x.
 
 ### Installation

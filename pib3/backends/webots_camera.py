@@ -27,6 +27,7 @@ Two sources of "AI" are available in simulation, chosen with
 """
 
 import logging
+import math
 import time
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
@@ -83,7 +84,7 @@ class WebotsCameraSubsystem:
 
     Examples:
         >>> with pib3.Webots() as sim:
-        ...     frame = sim.camera.get_frame(new=True)
+        ...     frame = sim.camera.get_frame()
         ...     img = frame.to_numpy()          # BGR, ready for OpenCV
     """
 
@@ -127,11 +128,11 @@ class WebotsCameraSubsystem:
             return False
         device = robot.getDevice(self.DEVICE_NAME)
         if device is None:
-            logger.warning(
-                "No Webots device named %r. The pib proto must contain a "
-                "Camera node (see pib3/resources/pib.proto); if you are using "
-                "your own world, re-import the proto.",
-                self.DEVICE_NAME,
+            hint(                 # once: a loop asks for every image
+                "no-camera",
+                f"No Webots device named {self.DEVICE_NAME!r}, so there are no images. The pib "
+                "proto must contain a Camera node (see pib3/resources/pib.proto); if you are "
+                "using your own world, re-import the proto.",
             )
             return False
         timestep = getattr(self._backend, "_timestep", None) or 32
@@ -159,9 +160,9 @@ class WebotsCameraSubsystem:
         """
         Get the current simulated camera frame.
 
-        Unlike the real backend there is no buffer and no waiting: Webots
-        renders synchronously, so this always returns the image belonging to
-        the current simulation step.
+        Webots renders one image per simulation step, and this returns the one
+        of the current step. The first call switches the camera on and lets
+        the simulation run on until there is an image.
 
         The frame is cached per simulation step, so calling this repeatedly
         without a :meth:`~pib3.backends.WebotsBackend.step` returns the same
@@ -170,25 +171,29 @@ class WebotsCameraSubsystem:
         seen.
 
         Args:
-            timeout: Simulated seconds to wait with ``new=True``; otherwise
-                nothing waits.
+            timeout: Longest wait for an image, in simulated seconds. With 0
+                the simulation does not run on.
             new: Let the simulation run until there is an image this method
                 has not returned yet.
 
         Returns:
             A :class:`CameraFrame` carrying a decoded BGR array, or None if
-            the robot has no camera or has not rendered an image yet.
+            the robot has no camera or there was no image in time.
         """
-        frame = self._current_frame()
-        if new:
-            steps = max(1, round(timeout * 1000.0 / (self._backend._timestep or 32)))
-            while (frame is None or frame.frame_id <= self._last_id) and steps > 0:
-                if not self._ensure_enabled() or not self._backend.step():
-                    return None
-                frame = self._current_frame()
-                steps -= 1
+        frame = self._frame_after(self._last_id if new else 0, timeout)
         if frame is not None:
             self._last_id = frame.frame_id
+        return frame
+
+    def _frame_after(self, seen: int, timeout: float) -> Optional[CameraFrame]:
+        """The current image as soon as its number is above ``seen``."""
+        steps = math.ceil(timeout * 1000.0 / (self._backend._timestep or 32))
+        frame = self._current_frame()
+        while frame is None or frame.frame_id <= seen:
+            if steps <= 0 or not self._ensure_enabled() or not self._backend.step():
+                return None
+            steps -= 1
+            frame = self._current_frame()
         return frame
 
     def frames(self, timeout: float = 5.0) -> Iterator[CameraFrame]:
@@ -207,10 +212,12 @@ class WebotsCameraSubsystem:
             ...     for det in sim.ai.get_detections(latest_only=True):
             ...         sim.set_joint(Joint.TURN_HEAD, ..., async_=True)
         """
+        seen = 0
         while True:
-            frame = self.get_frame(timeout=timeout, new=True)
+            frame = self._frame_after(seen, timeout)
             if frame is None:
                 return
+            seen = self._last_id = frame.frame_id
             yield frame
 
     def _current_frame(self) -> Optional[CameraFrame]:
@@ -282,7 +289,12 @@ class WebotsCameraSubsystem:
         """Number of frames handed out since connect."""
         return self._frame_id
 
-    def configure(self, **kwargs) -> None:
+    def configure(
+        self,
+        fps: Optional[int] = None,
+        quality: Optional[int] = None,
+        resolution: Optional[tuple] = None,
+    ) -> None:
         """No-op: resolution and FPS are properties of the proto/world."""
         logger.debug(
             "camera.configure() ignored in simulation — set width/height/"
@@ -411,6 +423,7 @@ class WebotsAISubsystem:
         self._receivers: Dict[str, AIDetectionReceiver] = {}
         self._current_model: Optional[str] = None
         self._recognition_on = False
+        self._recognition_since = 0.0         # simulated time it was switched on
         self._last_inferred_frame = -1
         self._add(RECOGNITION_MODEL, None)
 
@@ -558,16 +571,18 @@ class WebotsAISubsystem:
         device = camera.device
         has_recognition = getattr(device, "hasRecognition", None)
         if has_recognition is not None and not has_recognition():
-            logger.warning(
-                "The Camera node has no Recognition child, so ground-truth "
-                "detection is unavailable. Add `recognition Recognition {}` "
-                "to the Camera in pib.proto, or use a real model."
+            hint(
+                "no-recognition",
+                "The Camera node has no Recognition child, so \"recognition\" finds nothing. "
+                "Add `recognition Recognition {}` to the Camera in pib.proto, or use a real "
+                "model.",
             )
             return False
         if not self._recognition_on:
             timestep = getattr(self._backend, "_timestep", None) or 32
             device.recognitionEnable(int(timestep))
             self._recognition_on = True
+            self._recognition_since = camera._sim_time()
         return True
 
     def _disable_recognition(self) -> None:
@@ -581,14 +596,20 @@ class WebotsAISubsystem:
 
     # --- results --------------------------------------------------------
 
-    def _infer_started_models(self) -> None:
+    def _infer_started_models(self, timeout: float) -> None:
         """Produce one robot-shaped message per running model for this step.
 
         Runs at most once per rendered frame: Webots is synchronous, so
         polling three getters in one step must not pay for three inferences.
+
+        The first call lets the simulation run on until there is something to
+        look at, unless ``timeout`` is 0.
         """
         camera = self._backend.camera
-        frame = camera.get_frame()
+        if (timeout > 0 and RECOGNITION_MODEL in self._runners and self._enable_recognition()
+                and camera._sim_time() <= self._recognition_since):
+            self._backend.step()              # Webots recognizes from the next step on
+        frame = camera.get_frame(timeout)
         if frame is None or frame.frame_id == self._last_inferred_frame:
             return
         self._last_inferred_frame = frame.frame_id
@@ -664,15 +685,16 @@ class WebotsAISubsystem:
         """
         Objects visible to the simulated camera.
 
-        Webots renders synchronously, so results always describe the current
-        step; ``timeout`` is accepted for API compatibility and ignored.
+        The results describe the image of the current simulation step. Only
+        the first call after the start of a model lets the simulation run on,
+        until there is an image; with ``timeout=0`` it does not.
 
         Returns:
             List of :class:`Detection`. With ground-truth recognition,
             ``confidence`` is always 1.0.
         """
         receiver = self._receiver(model)
-        self._infer_started_models()
+        self._infer_started_models(timeout)
         receiver.warn_about_old_frames(latest_only, "sim.ai.get_detections")
         return receiver.get_detections(timeout=0.0, latest_only=latest_only)
 
@@ -693,7 +715,7 @@ class WebotsAISubsystem:
         objects but not about hands.
         """
         receiver = self._receiver(model)
-        self._infer_started_models()
+        self._infer_started_models(timeout)
         receiver.warn_about_old_frames(latest_only, "sim.ai.get_hand_landmarks")
         return receiver.get_hand_landmarks(timeout=0.0, latest_only=latest_only)
 
@@ -711,7 +733,7 @@ class WebotsAISubsystem:
         publishes, so ``pose.left_shoulder`` and friends work unchanged.
         """
         receiver = self._receiver(model)
-        self._infer_started_models()
+        self._infer_started_models(timeout)
         receiver.warn_about_old_frames(latest_only, "sim.ai.get_poses")
         return receiver.get_poses(timeout=0.0, latest_only=latest_only)
 

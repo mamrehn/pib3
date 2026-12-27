@@ -277,8 +277,9 @@ class HandPose(Enum):
         >>> robot.set_joints_pose(HandPose.LEFT_OPEN)
         >>> robot.set_joints_pose(HandPose.RIGHT_CLOSED)
 
-    For partial grip, use the joint lists:
-        >>> robot.set_joints({j: 50.0 for j in LEFT_HAND_JOINTS})  # 50% = half grip
+    For anything in between, name the hand:
+        >>> robot.set_joints({"left_hand": 50})                        # half closed
+        >>> robot.set_joints({"left_hand": 0, Joint.INDEX_LEFT: 100})  # point at something
     """
 
     # Values are wrapped in MappingProxyType so callers can't mutate the

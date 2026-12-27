@@ -27,6 +27,8 @@ from pib3.safety import (
     key_names,
     keyboard_hook_problem,
     normalize_key_name,
+    estop_message,
+    estop_sender,
     parse_estop_message,
 )
 
@@ -356,6 +358,10 @@ def test_remote_stop_messages():
     assert parse_estop_message({"data": '{"action": "stop", "source": "Herr A"}'}) == "Herr A"
     assert parse_estop_message({"data": ""}) == "remote"
     assert parse_estop_message({"data": '{"action": "resume"}'}) is None
+    message = estop_message("Raum 12: Tür offen", "me")
+    assert parse_estop_message(message) == "Raum 12: Tür offen" and estop_sender(message) == "me"
+    for older in ({"data": ""}, {"data": "[1]"}, {}, {"data": '{"source": "Herr A"}'}):
+        assert estop_sender(older) == ""                 # these stop everybody, as before
 
 
 # ==================== on-screen button (protocol only) ====================
@@ -380,6 +386,42 @@ def test_stop_button_protocol(tmp_path):
     button.notify_stopped("x")
     button.close()
     assert not button.running
+
+
+def test_a_window_with_much_to_complain_about_keeps_working(tmp_path):
+    """Nobody read its warnings: with 64 KB of them (Windows: 4 KB) it stood still."""
+    script = tmp_path / "chatty.py"
+    script.write_text(textwrap.dedent("""
+        import sys
+        print("READY", flush=True)
+        for i in range(3000):
+            print("a warning of the window system, number", i, file=sys.stderr)
+        sys.stderr.flush()
+        print("STOP", flush=True)
+        sys.stdin.read()
+    """))
+    pressed = threading.Event()
+    button = StopButton(on_stop=pressed.set, script=str(script))
+    assert button.start(timeout=10)
+    assert pressed.wait(10)
+    button.close()
+
+
+def test_the_window_gets_every_character_of_a_reason(tmp_path, monkeypatch):
+    """Also where the system's encoding lacks it, as cp1252 on Windows does."""
+    script = tmp_path / "echo.py"
+    script.write_text(textwrap.dedent("""
+        import sys
+        for line in sys.stdin:
+            print("ERROR " + ascii(line.strip()), flush=True)
+    """))
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+    button = StopButton(on_stop=lambda: None, script=str(script))
+    button.start(wait=False)
+    button.notify_stopped("Tür → offen")
+    assert button._ready.wait(10)
+    assert button.failure == ascii("STOPPED Tür → offen")
+    button.close()
 
 
 def test_stop_button_reports_a_failing_window(tmp_path):

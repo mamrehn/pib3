@@ -157,12 +157,13 @@ with Robot(host="172.26.34.149") as robot:
 ### Hand Poses
 
 ```python
-from pib3 import Robot, HandPose, LEFT_HAND_JOINTS
+from pib3 import Robot, HandPose, Joint
 
 with Robot(host="172.26.34.149") as robot:
-    robot.set_joints_pose(HandPose.LEFT_OPEN)              # Open hand
-    robot.set_joints_pose(HandPose.LEFT_CLOSED)            # Close hand
-    robot.set_joints({j: 50.0 for j in LEFT_HAND_JOINTS})  # 50% grip
+    robot.set_joints_pose(HandPose.LEFT_OPEN)                  # Open hand
+    robot.set_joints_pose(HandPose.LEFT_CLOSED)                # Close hand
+    robot.set_joints({"left_hand": 50})                        # 50% grip
+    robot.set_joints({"left_hand": 0, Joint.INDEX_LEFT: 100})  # Point at something
 ```
 
 ### Move the Hand to a Place

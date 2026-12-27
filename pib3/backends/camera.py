@@ -1815,22 +1815,26 @@ class CameraSubsystem:
             CameraFrame object, or None if there is no current image: none
             came within ``timeout``, or the camera has stopped sending.
         """
-        self._ensure_subscribed()
-        seen = self._last_id if new else 0
-        if not self._receiver.is_current:
-            latest = self._receiver.get_latest()        # an old image does not count
-            seen = max(seen, latest.frame_id if latest else 0)
-        frame = self._receiver.wait_for_frame(after=seen, timeout=timeout)
+        frame = self._frame_after(self._last_id if new else 0, timeout)
         if frame is not None:
             self._last_id = frame.frame_id
         return frame
+
+    def _frame_after(self, seen: int, timeout: float) -> Optional[CameraFrame]:
+        """The current image as soon as its number is above ``seen``."""
+        self._ensure_subscribed()
+        if not self._receiver.is_current:
+            latest = self._receiver.get_latest()        # an old image does not count
+            seen = max(seen, latest.frame_id if latest else 0)
+        return self._receiver.wait_for_frame(after=seen, timeout=timeout)
 
     def frames(self, timeout: float = 5.0) -> Iterator[CameraFrame]:
         """
         Every new image, for a ``for`` loop. Works in Webots and on the robot.
 
         The loop runs as fast as images come. If its body takes longer than
-        that, it gets the newest image next and misses those in between.
+        that, it gets the newest image next and misses those in between. Two
+        loops in two threads both get every image.
 
         Args:
             timeout: Longest wait for the next image in seconds. If none
@@ -1842,12 +1846,14 @@ class CameraSubsystem:
             ...     if cv2.waitKey(1) == ord("q"):
             ...         break
         """
+        seen = 0
         while True:
-            frame = self.get_frame(timeout=timeout, new=True)
+            frame = self._frame_after(seen, timeout)
             if frame is None:
                 logger.warning(
                     "No new camera image for %g s; the loop over camera.frames() ends.", timeout)
                 return
+            seen = self._last_id = frame.frame_id
             yield frame
 
     def get_frames(self) -> List[CameraFrame]:

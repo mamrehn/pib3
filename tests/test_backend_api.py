@@ -6,17 +6,22 @@ layout the pib backend actually parses, the robot's own invert/range
 settings in direct mode, the emergency freeze, and the Webots twin.
 """
 
+import inspect
 import math
 import threading
 import time
 import types
+import typing
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+import pib3
 from pib3 import Joint, Trajectory
-from pib3.backends.base import normalize_unit
-from pib3.backends.camera import AIDetectionReceiver
+from pib3.backends import WebotsBackend
+from pib3.backends.base import RobotBackend, normalize_unit
+from pib3.backends.camera import AIDetectionReceiver, AISubsystem, CameraSubsystem
 from pib3.backends.detection_messages import make_detection, make_detection_array
 from pib3.backends.hints import already_hinted, reset_hints
 from pib3.backends.robot import (
@@ -24,9 +29,10 @@ from pib3.backends.robot import (
     joint_trajectory_message,
     parse_robot_motor_config,
 )
+from pib3.backends.webots_camera import WebotsAISubsystem, WebotsCameraSubsystem
 from pib3.safety import ESTOP_TOPIC, parse_estop_message
 from pib3.trajectory import _interpolate_stroke_points, _within_motor_limits, _wrap_angles
-from pib3.types import Stroke
+from pib3.types import MOTOR_GROUPS, Stroke
 
 from .fake_robot import MemoryRos
 from .test_safety import MemoryBackend
@@ -38,6 +44,30 @@ def robot():
     backend = MemoryBackend()
     yield backend
     backend._deactivate_safety()
+
+
+# ==================== the same program everywhere ====================
+
+
+@pytest.mark.parametrize("real, simulated", [
+    (RealRobotBackend, WebotsBackend), (CameraSubsystem, WebotsCameraSubsystem),
+    (AISubsystem, WebotsAISubsystem)])
+def test_the_simulated_robot_takes_the_same_arguments(real, simulated):
+    """robot.speak(..., language="en") was a TypeError in Webots."""
+    def methods(kind):
+        return {name: list(inspect.signature(method).parameters)
+                for name, method in inspect.getmembers(kind, inspect.isfunction)
+                if not name.startswith("_")}
+    real, simulated = methods(real), methods(simulated)
+    both = real.keys() & simulated.keys()
+    assert len(both) >= 5 and {n: simulated[n] for n in both} == {n: real[n] for n in both}
+
+
+def test_editors_know_what_with_gives():
+    """They took ``robot`` for a RobotBackend: no robot.camera, robot.ai or sim.step()."""
+    hints = typing.get_type_hints(RobotBackend.__enter__)
+    assert hints["self"] is hints["return"] and isinstance(hints["return"], typing.TypeVar)
+    assert (Path(pib3.__file__).parent / "py.typed").exists()
 
 
 # ==================== arguments ====================
@@ -53,6 +83,32 @@ def test_enum_member_names_are_accepted(robot):
     robot.set_joint("index_left", 50.0, async_=True)
     sent = [list(p) for p, _ in robot.sent]
     assert sent == [["turn_head_motor"], ["index_left_stretch"]]
+
+
+def test_a_group_stands_for_its_joints(robot):
+    def sent(positions):
+        assert robot.set_joints(positions, async_=True)
+        return {name: round(robot._radians_to_percent(name, value)) for name, value in robot.sent[-1][0].items()}
+
+    fist = dict.fromkeys(MOTOR_GROUPS["left_hand"], 0)
+    pointing = {**fist, "index_left_stretch": 100}
+    assert sent({"left_hand": 0}) == fist
+    assert sent({"left_hand": 0, Joint.INDEX_LEFT: 100}) == pointing
+    assert sent({"index_left": 100, "Left_Hand": 0}) == pointing          # whatever comes first
+    assert sent({"head": 50, "left_hand": 0}) == {**fist, "turn_head_motor": 50, "tilt_forward_motor": 50}
+
+
+def test_a_group_where_one_joint_is_needed_says_so(robot):
+    for call in (lambda: robot.set_joint("left_hand", 0), lambda: robot.get_joint("left_hand"),
+                 lambda: robot.run_trajectory(Trajectory(["left_hand"], [[0.0]]))):
+        with pytest.raises(ValueError, match=r"'left_hand' is a group of joints.*set_joints\({'left_hand': 50}\)"):
+            call()
+    with pytest.raises(ValueError, match="Did you mean 'left_arm'"):
+        robot.get_joints("left arm")
+    with pytest.raises(TypeError, match="Joint must be a Joint"):
+        robot.set_joints({5: 50})
+    with pytest.raises(TypeError, match="position of left_hand: expected a number"):
+        robot.set_joints({"left_hand": "zu"})
 
 
 def test_unit_spellings():

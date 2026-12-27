@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import math
-import re
 import socket
 import threading
 import time
@@ -21,13 +20,17 @@ from typing import (
 import numpy as np
 
 from .._threads import wait as wait_for
-from .base import MotorNameType, RobotBackend, UnitType
+from .base import JointsType, RobotBackend, UnitType
 from .hints import Report, hint
-from .audio import AudioOutput, AudioInput, RobotAudioPlayer, RobotAudioRecorder, DEFAULT_SAMPLE_RATE
+from .audio import (
+    DEFAULT_SAMPLE_RATE, ROBOT_VOICE, AudioInput, AudioOutput, RobotAudioPlayer, RobotAudioRecorder,
+)
 from .rosbridge import RosConnection, ServiceError, Subscription, check_port
 from ..config import DEFAULT_HOST, LowLatencyConfig, RobotConfig, default_host
 from ..kinematics import joints_mirrored_in
-from ..safety import ESTOP_TOPIC, ESTOP_TOPIC_TYPE, estop_message, parse_estop_message
+from ..safety import (
+    ESTOP_TOPIC, ESTOP_TOPIC_TYPE, estop_message, estop_sender, parse_estop_message,
+)
 from ..types import DEFAULT_MOTOR_SETTINGS, ImuType, AIModel, resolve_model_name
 from .detection_messages import detection_topic
 
@@ -37,9 +40,6 @@ if TYPE_CHECKING:
     from .camera import AISubsystem, CameraSubsystem
 
 logger = logging.getLogger(__name__)
-
-#: Names of the robot's own voices: five female and five male ones.
-_ROBOT_VOICE = re.compile(r"[FM][1-5]")
 
 # Type alias for Tinkerforge motor mapping: motor_name -> (bricklet_uid, channel)
 TinkerforgeMotorMapping = Dict[str, Tuple[str, int]]
@@ -419,6 +419,7 @@ class RealRobotBackend(RobotBackend):
         self.port = port
         self.timeout = timeout
         self.ai_owner = ai_owner or _default_ai_owner()
+        self._estop_sender = uuid.uuid4().hex     # in this object's stop messages
         self._ros: Optional[RosConnection] = None
         # Joint positions received from robot via /joint_trajectory topic
         self._joint_positions: Dict[str, float] = {}
@@ -643,6 +644,10 @@ class RealRobotBackend(RobotBackend):
         source = parse_estop_message(message)
         if source is None or self._stopped:
             return
+        # The robot sends back what this program published itself. That may
+        # arrive after a quick resume(), and must not stop it again.
+        if estop_sender(message) == self._estop_sender:
+            return
         # Runs on the network thread; the freeze talks to hardware.
         threading.Thread(
             target=self._trigger_stop,
@@ -661,7 +666,7 @@ class RealRobotBackend(RobotBackend):
         if ros is None or not ros.is_connected:
             return
         ros.publish(ESTOP_TOPIC, ESTOP_TOPIC_TYPE,
-                    estop_message(f"{socket.gethostname()}: {reason}"))
+                    estop_message(f"{socket.gethostname()}: {reason}", self._estop_sender))
 
     def _stop_button_title(self) -> str:
         return self.host
@@ -768,8 +773,10 @@ class RealRobotBackend(RobotBackend):
     def _on_joint_trajectory(self, message: dict) -> None:
         """Callback for position updates from /joint_trajectory topic.
 
-        The robot publishes current positions when motors move.
-        Message format: trajectory_msgs/msg/JointTrajectory
+        The robot publishes the new target of every motor it moves, as
+        trajectory_msgs/msg/JointTrajectory with one joint. Several joints
+        have one point each, as in :func:`joint_trajectory_message`, or share
+        one point, as usual in ROS.
         """
         joint_names = message.get('joint_names', [])
         points = message.get('points', [])
@@ -777,13 +784,15 @@ class RealRobotBackend(RobotBackend):
         if joint_names and points:
             try:
                 positions = points[0].get('positions', [])
+                if len(positions) == 1:
+                    positions = [point['positions'][0] for point in points]
                 with self._joint_positions_lock:
                     for i, name in enumerate(joint_names):
                         if i < len(positions):
                             # Convert centidegrees to radians
                             centidegrees = float(positions[i])
                             self._joint_positions[name] = self._centidegrees_to_radians(centidegrees)
-            except (ValueError, IndexError, TypeError):
+            except (ValueError, IndexError, KeyError, TypeError):
                 pass
 
     # ==================== LOW-LATENCY TINKERFORGE METHODS ====================
@@ -1049,9 +1058,7 @@ class RealRobotBackend(RobotBackend):
             ['2cPP', '2cPm', '2cPQ']
         """
         if self._tinkerforge_conn is None:
-            # Try to connect if not already connected
-            self._low_latency_config.enabled = True
-            self._connect_tinkerforge()
+            self._connect_tinkerforge()       # with motor_mode="ros", motors keep moving through ROS
 
         if self._tinkerforge_conn is None:
             logger.warning("Cannot discover bricklets: Tinkerforge not connected")
@@ -1758,7 +1765,7 @@ class RealRobotBackend(RobotBackend):
 
     def set_motor_settings(
         self,
-        motors: Union[MotorNameType, Iterable[MotorNameType]],
+        motors: JointsType,
         use_defaults: bool = False,
         timeout: float = 5.0,
         **settings: Any,
@@ -1874,7 +1881,7 @@ class RealRobotBackend(RobotBackend):
 
     def get_motor_settings(
         self,
-        motors: Union[None, MotorNameType, Iterable[MotorNameType]] = None,
+        motors: Optional[JointsType] = None,
         use_defaults: bool = False,
     ) -> Dict[str, Dict]:
         """
@@ -2261,7 +2268,7 @@ class RealRobotBackend(RobotBackend):
         # Every waypoint runs at the default speed, whatever an earlier call
         # (e.g. the slow go_home) left on the channels.
         speed = self.default_speed
-        velocity = round(speed * 100) if speed else None
+        velocity = self._centidegrees_per_second(speed)
         next_tick = time.monotonic()
 
         for i, point in enumerate(waypoints):
@@ -3230,8 +3237,8 @@ class RealRobotBackend(RobotBackend):
             use_robot_tts: True: only the robot's own voice, on the robot.
                 False: only Piper. None (default): whichever suits
                 ``output`` and ``voice``, and the other one if that fails.
-            language: Language of the text for the robot's voice (e.g. "en",
-                "de"). Piper's language is that of its ``voice``.
+            language: Language of the text (e.g. "en", "de"). A Piper voice
+                that you name speaks its own.
 
         Returns:
             True if the text was spoken; with ``block=False`` always True
@@ -3248,14 +3255,14 @@ class RealRobotBackend(RobotBackend):
         destination = self._resolve_output(output)
         if use_robot_tts or destination is not AudioOutput.LOCAL:
             self._require_ros()
-        own_voice = bool(voice and _ROBOT_VOICE.fullmatch(voice))
+        own_voice = bool(voice and ROBOT_VOICE.fullmatch(voice))
 
         def on_robot() -> Optional[bool]:
             return self._speak_on_robot(text, language, wait=block,
                                         voice=voice if own_voice else "")
 
         def with_piper() -> Optional[bool]:
-            return self._speak_with_piper(text, destination, None if own_voice else voice)
+            return self._speak_with_piper(text, destination, voice, language)
 
         if use_robot_tts:
             ways = [on_robot]

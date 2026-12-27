@@ -13,7 +13,7 @@ import numpy as np
 
 from .._threads import wait
 from ..safety import describe_keys
-from .base import MotorNameType, RobotBackend, UnitType, _check_number
+from .base import PositionsType, RobotBackend, UnitType, _check_number
 from .hints import Report, hint
 
 if TYPE_CHECKING:
@@ -253,7 +253,7 @@ class WebotsBackend(RobotBackend):
         visual servoing in simulation a genuinely closed loop.
 
         Examples:
-            >>> frame = sim.camera.get_frame(new=True)
+            >>> frame = sim.camera.get_frame()
             >>> img = frame.to_numpy()      # BGR, ready for OpenCV
         """
         if self._camera_subsystem is None:
@@ -282,7 +282,7 @@ class WebotsBackend(RobotBackend):
 
     def set_joints(
         self,
-        positions: Dict[MotorNameType, float],
+        positions: PositionsType,
         unit: UnitType = "percent",
         async_: bool = False,
         timeout: Optional[float] = None,
@@ -785,7 +785,7 @@ class WebotsBackend(RobotBackend):
         Examples:
             >>> with pib3.Webots() as sim:
             ...     while sim.step():
-            ...         for det in sim.ai.get_detections():
+            ...         for det in sim.ai.get_detections(latest_only=True):
             ...             sim.set_joint(Joint.TURN_HEAD, ..., async_=True)
         """
         self._ensure_connected("sim.step()")

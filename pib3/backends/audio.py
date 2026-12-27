@@ -22,6 +22,7 @@ microphone work without it.
 import io
 import logging
 import math
+import re
 import sys
 import threading
 import time
@@ -36,6 +37,7 @@ import numpy as np
 
 from .._download import CACHE_DIR, download
 from .._threads import BackgroundWorker, wait
+from .hints import hint
 
 if TYPE_CHECKING:
     from .rosbridge import RosConnection, Subscription
@@ -106,6 +108,8 @@ ROBOT_MIC_SAMPLE_RATE = 16000
 # Piper TTS settings
 PIPER_MODEL_DIR = CACHE_DIR / "piper_models"
 DEFAULT_PIPER_VOICE = "de_DE-thorsten-high"  # German Thorsten voice
+#: The voice for a language, for programs that name none.
+PIPER_VOICES = {"de": DEFAULT_PIPER_VOICE, "en": "en_US-lessac-medium"}
 _PIPER_VOICES_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
 
 
@@ -154,7 +158,9 @@ def to_int16(data: AudioData) -> np.ndarray:
     Audio data as the mono int16 samples pib3 works with.
 
     - ``bytes`` are 16-bit samples, as in a WAV file.
-    - Whole numbers are samples already.
+    - Whole numbers are 16-bit samples already. Arrays read from 8- or 32-bit
+      files are converted: ``uint8``, where 128 is silence, and whole numbers
+      far beyond the 16-bit range.
     - Floats from -1.0 to 1.0 become -32767 to 32767. A float array with much
       larger values holds int16 samples and is only rounded.
     - An array with two dimensions ``(samples, channels)`` is mixed to mono.
@@ -179,8 +185,13 @@ def to_int16(data: AudioData) -> np.ndarray:
     samples = audio.astype(np.float64)
     if not np.isfinite(samples).all():
         raise ValueError("The audio contains NaN or infinite samples.")
-    if audio.dtype.kind == "f" and np.abs(samples).max() <= _NORMALIZED_PEAK:
+    peak = np.abs(samples).max()
+    if audio.dtype.kind == "f" and peak <= _NORMALIZED_PEAK:
         samples *= 32767.0
+    elif audio.dtype == np.uint8:
+        samples = (samples - 128.0) * 256.0
+    elif audio.dtype.kind != "f" and peak > 2 ** 20:      # a sum of int16 sounds stays below that
+        samples /= 65536.0
     if samples.ndim == 2:
         # (samples, channels); some packages have it the other way round.
         channel_axis = 0 if samples.shape[0] <= 8 < samples.shape[1] else 1
@@ -727,6 +738,7 @@ class RobotAudioPlayer:
         self._stop_event = threading.Event()
         self._hurry = threading.Event()
         self._finished_at = 0.0          # time.monotonic() when all is played
+        self._ends: List[float] = []     # the same for each piece the robot has
 
     def play(
         self,
@@ -786,8 +798,10 @@ class RobotAudioPlayer:
             except Exception as exc:
                 logger.warning("The audio did not reach the robot: %s", exc)
                 return False
-            due = max(due, time.monotonic()) + len(piece) / self.PLAYBACK_RATE
+            now = time.monotonic()
+            due = max(due, now) + len(piece) / self.PLAYBACK_RATE
             self._finished_at = due
+            self._ends = [end for end in self._ends if end > now] + [due]
         return True
 
     def stop(self) -> None:
@@ -800,7 +814,9 @@ class RobotAudioPlayer:
         self._sender.clear()
         self._stop_event.set()
         self._stop_event = threading.Event()
-        self._finished_at = 0.0
+        # What comes next has to wait for the piece that is playing.
+        self._ends = [end for end in self._ends if end > time.monotonic()][:1]
+        self._finished_at = self._ends[0] if self._ends else 0.0
         if self._ros.is_connected:
             try:
                 self._ros.call(self.CLEAR_SERVICE, timeout=2.0)
@@ -1081,6 +1097,21 @@ class AudioStreamReceiver:
 
 
 # ==================== PIPER TTS ====================
+
+#: Names of the robot's own voices: five female and five male ones.
+ROBOT_VOICE = re.compile(r"[FM][1-5]")
+
+
+def piper_voice(voice: Optional[str] = None, language: str = "de") -> str:
+    """The Piper voice for a program that names one, one of the robot's, or none."""
+    if voice and not ROBOT_VOICE.fullmatch(voice):
+        return voice
+    found = PIPER_VOICES.get(language.strip().lower()[:2])
+    if found is None:
+        hint("piper-language",
+             f"pib3 knows no Piper voice for language={language!r}, so a German one reads the "
+             "text. Name one with voice=..., from https://huggingface.co/rhasspy/piper-voices.")
+    return found or DEFAULT_PIPER_VOICE
 
 
 class PiperTTS:

@@ -19,6 +19,7 @@ from pib3 import (
     TrajectoryConfig,
     sketch_to_trajectory,
 )
+from pib3.backends.base import RobotBackend
 from pib3.kinematics import ARM_JOINTS, DIRECTIONS, WEBOTS_MIRRORED_JOINTS, _hand, hand_tool
 from pib3.trajectory import URDF_TO_MOTOR_NAME, _interpolate_stroke_points, _map_to_3d, convert_waypoints
 
@@ -62,6 +63,14 @@ def test_nothing_is_a_trajectory_too():
 def test_columns_and_joints_must_fit(waypoints):
     with pytest.raises(ValueError, match="one column per joint"):
         Trajectory(["elbow_left", "wrist_left"], waypoints)
+
+
+def test_joints_may_be_named_as_in_programs():
+    names = ["ELBOW_LEFT", "turn_head", " index_left", Joint.WRIST_LEFT, "no_motor"]
+    assert Trajectory(names, np.zeros((1, 5))).joint_names == [
+        "elbow_left", "turn_head_motor", "index_left_stretch", "wrist_left", "no_motor"]
+    motors = RobotBackend.MOTOR_NAMES
+    assert Trajectory(motors, np.zeros((1, len(motors)))).joint_names == motors
 
 
 def test_an_unknown_frame_is_an_error():

@@ -112,7 +112,7 @@ some = robot.get_joints([Joint.ELBOW_LEFT, Joint.WRIST_LEFT])
 everything = robot.get_joints()
 ```
 
-The groups are `head`, `left_arm`, `left_hand`, `right_arm` and `right_hand`.
+The groups are `head`, `left_arm`, `left_hand`, `right_arm` and `right_hand`. `set_joints()` knows them, too.
 
 ---
 
@@ -143,12 +143,13 @@ with Robot(host="172.26.34.149") as robot:
 ## Hands
 
 ```python
-from pib3 import HandPose, LEFT_HAND_JOINTS, Robot
+from pib3 import HandPose, Joint, Robot
 
 with Robot(host="172.26.34.149") as robot:
     robot.set_joints_pose(HandPose.LEFT_CLOSED)
     robot.set_joints_pose(HandPose.LEFT_OPEN)
-    robot.set_joints({joint: 50 for joint in LEFT_HAND_JOINTS})    # half closed
+    robot.set_joints({"left_hand": 50})                          # half closed
+    robot.set_joints({"left_hand": 0, Joint.INDEX_LEFT: 100})    # point at something
 ```
 
 ---

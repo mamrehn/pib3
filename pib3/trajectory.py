@@ -75,6 +75,13 @@ URDF_TO_MOTOR_NAME = {
 }
 
 
+def _motor_name(name: Union[Joint, str]) -> str:
+    """The motor that is meant by a Joint, or by its name: "turn_head" is "turn_head_motor"."""
+    text = name.value if isinstance(name, Joint) else str(name).strip()
+    member = Joint.__members__.get(text.upper())
+    return member.value if member else text
+
+
 @dataclass
 class Trajectory:
     """Joint angles over time: one row (waypoint) per time step.
@@ -83,7 +90,7 @@ class Trajectory:
     Webots. Angles are radians.
 
     Attributes:
-        joint_names: The joint of each column.
+        joint_names: The joint of each column: Joint members or motor names.
         waypoints: Array of shape (N, number of joints).
         metadata: Additional information (place of the paper, reached points, ...).
         coordinate_frame: Whose angles they are:
@@ -114,9 +121,7 @@ class Trajectory:
     COORDINATE_FRAMES = ("model", "robot", "webots")
 
     def __post_init__(self):
-        self.joint_names = [
-            name.value if isinstance(name, Joint) else str(name) for name in self.joint_names
-        ]
+        self.joint_names = [_motor_name(name) for name in self.joint_names]
         self.waypoints = np.asarray(self.waypoints, dtype=np.float64)
         if self.waypoints.size == 0:
             self.waypoints = self.waypoints.reshape(0, len(self.joint_names))

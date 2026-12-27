@@ -32,10 +32,6 @@ def main():
         sim.camera.show_on_display()      # live panel in the 3D view
         sim.go_home()
 
-        # Webots needs a step after switching the camera on; new=True waits
-        # until the first image is there.
-        sim.camera.get_frame(new=True)
-
         frame_no = 0
 
         # ------------------------------------------------------------------

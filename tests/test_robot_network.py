@@ -389,6 +389,19 @@ def test_a_loop_over_frames_gets_each_image_once(pib, ros_robot, caplog):
     assert "No new camera image" in caplog.text            # then the camera went silent
 
 
+def test_two_loops_over_frames_both_get_every_image(pib, ros_robot):
+    """One shows the video, the other looks for something: they took images from each other."""
+    camera = ros_robot.camera
+    camera._ensure_subscribed()
+    assert wait_until(lambda: pib.ros.subscribers("/camera_topic"))
+    video, search = camera.frames(timeout=2), camera.frames(timeout=2)
+    for n in range(1, 4):
+        send_image(pib, 40 * n)
+        assert next(video).frame_id == n
+        assert next(search).frame_id == n
+    assert camera.get_frame(new=True, timeout=0) is None       # the loops had them all
+
+
 def test_a_camera_that_stopped_shows_no_old_image(pib, ros_robot, monkeypatch):
     monkeypatch.setattr(camera_module, "STREAM_STALE_SECONDS", 0.2)
     camera = ros_robot.camera
@@ -525,11 +538,13 @@ def test_a_robot_that_does_not_know_its_arm_gets_a_hint(pib, caplog):
     del pib.ros.services["/get_joint_position"]
     backend = program(pib, "ros")
     try:
+        begin = time.monotonic()
         assert backend.move_hand("left", [-400, -200, 500], async_=True)
+        asked = time.monotonic() - begin
         assert "cannot check whether the arm gets past pib's body" in caplog.text
         begin = time.monotonic()
         assert backend.move_hand("left", [-400, -200, 520], async_=True)
-        assert time.monotonic() - begin < 0.5, "it knows its last target now"
+        assert time.monotonic() - begin < 0.8 * asked, "it knows its last target now"
     finally:
         backend.disconnect()
 
@@ -542,6 +557,24 @@ def test_a_drawing_turns_the_right_shoulder_of_this_robot(pib, robot):
     by_hand = Trajectory(names, trajectory.waypoints)
     assert robot.run_trajectory(by_hand, approach_speed=2000)
     assert pib.channel(names[0]).target == 1000, "what a program writes goes to the motor"
+
+
+def test_a_trajectory_may_name_joints_as_programs_do(pib, robot):
+    """These names passed the check, but their columns were left out."""
+    trajectory = Trajectory(["elbow_left", "wrist_left"], np.radians([[20, 30]]))
+    trajectory.joint_names = ["ELBOW_LEFT", "turn_head"]
+    assert robot.run_trajectory(trajectory, approach_speed=0)
+    assert [pib.channel(name).target for name in ("elbow_left", "turn_head_motor")] == [2000, 3000]
+
+
+def test_no_speed_is_so_small_that_it_means_full_speed(pib, robot):
+    """The servo bricklets take a velocity of 0 for "no limit"."""
+    robot.set_joint(ELBOW, 80, unit="deg", speed=0.001, async_=True)
+    channel = pib.channel("elbow_left")
+    assert wait_until(lambda: channel.target == 8000) and channel.velocity == 1
+    robot.default_speed = 0.001
+    assert robot.run_trajectory(Trajectory(["wrist_left"], [[0.5]]), approach_speed=0)
+    assert pib.channel("wrist_left").velocity == 1
 
 
 def test_a_robot_whose_shoulders_fit_the_model_is_not_turned(pib, caplog):
@@ -648,6 +681,25 @@ def test_ros_mode_waits_as_long_as_the_robot_needs(pib, ros_robot):
     assert time.monotonic() - start < 1.6
 
 
+def test_looking_for_the_bricklets_does_not_change_how_motors_move(pib, ros_robot):
+    assert sorted(ros_robot.discover_servo_bricklets()) == sorted(pib.uids.values())
+    assert not ros_robot.low_latency_available
+    assert ros_robot.set_joint(ELBOW, 10, unit="deg", async_=True)
+    assert pib.targets["elbow_left"] == 1000, "through ROS, as the program wants"
+
+
+def test_positions_of_several_joints_in_one_message(pib, ros_robot):
+    """One point per joint, as pib's nodes send them, or one point for all, as usual in ROS."""
+    names = ["elbow_left", "wrist_left"]
+    assert wait_until(lambda: pib.ros.subscribers("/joint_trajectory"))
+    for points in ([[1000.0], [2000.0]], [[3000.0, 4000.0]]):
+        pib.ros.publish("/joint_trajectory", {
+            "joint_names": names, "points": [{"positions": p, "velocities": []} for p in points]})
+        expected = [value / 100 for point in points for value in point]
+        assert wait_until(lambda: list(ros_robot.get_joints(names, unit="deg", timeout=0).values())
+                          == pytest.approx(expected))
+
+
 def test_without_bricklets_the_motors_move_through_ros(caplog):
     with FakeRobot(bricklets=False) as pib:
         backend = program(pib)
@@ -679,6 +731,25 @@ def test_stop_freezes_a_running_move_at_once(pib, robot):
         robot.set_joint(ELBOW, 0)
     robot.resume()
     assert robot.set_joint(ELBOW, held / 100 + 1, unit="deg")
+
+
+def test_going_on_right_after_a_stop(pib, robot):
+    """The robot sends a program's own stop message back; that must not stop it again."""
+    other = program(pib)
+    try:
+        robot.set_joint(ELBOW, 5, unit="deg", speed=2000)
+        robot.stop()
+        robot.resume()
+        assert wait_until(lambda: other.stopped), "everybody else stays stopped"
+        time.sleep(0.1)
+        assert not robot.stopped
+        assert robot.set_joint(ELBOW, 10, unit="deg", speed=2000)
+        other.stop()                                    # a stop of its own still counts
+        other.resume()
+        other.stop("somebody else")
+        assert wait_until(lambda: robot.stopped) and "somebody else" in robot.stop_reason
+    finally:
+        other.disconnect()
 
 
 def test_stop_reaches_every_program_on_the_robot(pib, robot):
@@ -756,6 +827,19 @@ def test_stop_audio_silences_the_robot(pib, robot):
     assert len(pib.audio.heard) == heard and heard <= 2
 
 
+def test_a_sound_after_a_stop_waits_for_the_piece_that_plays(pib, robot):
+    """The robot cannot break off a piece, so the next sound begins only after it."""
+    pib.audio.speed = 1.0
+    robot.play_audio(np.ones(2 * 16000, dtype=np.int16), block=False)
+    assert wait_until(lambda: robot._robot_audio_player and robot._robot_audio_player._ends)
+    start = time.monotonic()
+    robot.stop_audio()
+    robot.stop_audio()                                     # twice changes nothing
+    assert robot.play_audio(np.ones(1600, dtype=np.int16)) is True
+    assert 1.5 < time.monotonic() - start < 4
+    assert wait_until(lambda: len(pib.audio.heard) == 2 and pib.audio.silent, timeout=2.0)
+
+
 def test_blocking_audio_can_be_stopped_from_another_thread(pib, robot):
     threading.Timer(0.3, robot.stop_audio).start()
     start = time.monotonic()
@@ -802,6 +886,7 @@ def test_a_program_that_ends_still_says_its_last_words(pib):
         backend.speak("Auf Wiedersehen.", block=False)
     assert wait_until(lambda: pib.audio.heard == [("speech", "Auf Wiedersehen.")])
 
+
 def test_a_program_that_crashes_does_not_go_on_talking(pib):
     pib.audio.synthesis_time = 1.0                  # the robot prepares for seconds
     start = time.monotonic()
@@ -847,9 +932,11 @@ def test_without_the_robots_voice_piper_speaks(monkeypatch):
         backend = program(pib)
         spoken = []
         monkeypatch.setattr(backend, "_speak_with_piper",
-                            lambda text, output, voice=None: spoken.append(text) or True)
-        assert backend.speak("Hallo.") is True and spoken == ["Hallo."]
-        assert backend.speak("Hallo.", use_robot_tts=True) is False and spoken == ["Hallo."]
+                            lambda text, output, voice, language: spoken.append((text, language)) or True)
+        assert backend.speak("Hallo.") is True and spoken == [("Hallo.", "de")]
+        assert backend.speak("Hallo.", use_robot_tts=True) is False and len(spoken) == 1
+        # An English text must not be read by a German voice.
+        assert backend.speak("Hello.", language="en") and spoken[-1] == ("Hello.", "en")
         backend.disconnect()
 
 

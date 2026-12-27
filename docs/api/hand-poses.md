@@ -11,7 +11,7 @@ The PIB robot has 12 finger joints (6 per hand). All values are in percent where
 The `HandPose` enum provides preset poses for quick hand control. Use `set_joints_pose()` to apply one:
 
 ```python
-from pib3 import HandPose, LEFT_HAND_JOINTS, RIGHT_HAND_JOINTS
+from pib3 import HandPose, Joint, Robot
 
 with Robot(host="172.26.34.149") as robot:
     # Preset poses
@@ -20,9 +20,9 @@ with Robot(host="172.26.34.149") as robot:
     robot.set_joints_pose(HandPose.RIGHT_OPEN)     # Open right hand
     robot.set_joints_pose(HandPose.RIGHT_CLOSED)   # Close right hand
 
-    # Partial grip using joint lists (plain dict → set_joints)
-    robot.set_joints({j: 50.0 for j in LEFT_HAND_JOINTS})   # 50% grip
-    robot.set_joints({j: 75.0 for j in RIGHT_HAND_JOINTS})  # 75% grip
+    # Anything in between: name the hand
+    robot.set_joints({"left_hand": 50, "right_hand": 75})           # half and a quarter closed
+    robot.set_joints({"left_hand": 0, Joint.INDEX_LEFT: 100})       # point at something
 ```
 
 !!! note "`set_joints` vs `set_joints_pose`"
@@ -48,7 +48,8 @@ with Robot(host="172.26.34.149") as robot:
 
 ## Joint Lists
 
-For custom poses, use the joint lists with the `Joint` enum:
+`"left_hand"` and `"right_hand"` stand for these joints. The lists are there for
+programs that go through them one by one:
 
 | List | Contents |
 |------|----------|
@@ -107,12 +108,8 @@ from pib3 import Robot, Joint
 
 with Robot(host="172.26.34.149") as robot:
     robot.set_joints({
-        Joint.THUMB_LEFT_OPPOSITION: 50.0,
-        Joint.THUMB_LEFT_STRETCH: 50.0,
-        Joint.INDEX_LEFT: 100.0,     # Open (pointing)
-        Joint.MIDDLE_LEFT: 0.0,      # Closed
-        Joint.RING_LEFT: 0.0,        # Closed
-        Joint.PINKY_LEFT: 0.0,       # Closed
+        "left_hand": 0,              # The whole hand closed ...
+        Joint.INDEX_LEFT: 100,       # ... but not this finger
     })
 ```
 
@@ -123,12 +120,9 @@ from pib3 import Robot, Joint
 
 with Robot(host="172.26.34.149") as robot:
     robot.set_joints({
-        Joint.THUMB_LEFT_OPPOSITION: 0.0,
-        Joint.THUMB_LEFT_STRETCH: 0.0,
-        Joint.INDEX_LEFT: 100.0,     # Open
-        Joint.MIDDLE_LEFT: 100.0,    # Open
-        Joint.RING_LEFT: 0.0,        # Closed
-        Joint.PINKY_LEFT: 0.0,       # Closed
+        "left_hand": 0,
+        Joint.INDEX_LEFT: 100,
+        Joint.MIDDLE_LEFT: 100,
     })
 ```
 
@@ -139,19 +133,16 @@ from pib3 import Robot, Joint
 
 with Robot(host="172.26.34.149") as robot:
     robot.set_joints({
-        Joint.THUMB_LEFT_OPPOSITION: 100.0,
-        Joint.THUMB_LEFT_STRETCH: 100.0,   # Open (up)
-        Joint.INDEX_LEFT: 0.0,             # Closed
-        Joint.MIDDLE_LEFT: 0.0,            # Closed
-        Joint.RING_LEFT: 0.0,              # Closed
-        Joint.PINKY_LEFT: 0.0,             # Closed
+        "left_hand": 0,
+        Joint.THUMB_LEFT_OPPOSITION: 100,
+        Joint.THUMB_LEFT_STRETCH: 100,
     })
 ```
 
 ## Animation Example
 
 ```python
-from pib3 import Robot, Joint, HandPose, LEFT_HAND_JOINTS
+from pib3 import Robot, Joint, HandPose
 
 with Robot(host="172.26.34.149") as robot:
     # Open hand (default async_=False waits for completion)
@@ -171,12 +162,9 @@ with Robot(host="172.26.34.149") as robot:
 Apply the same grip to both hands:
 
 ```python
-from pib3 import Robot, LEFT_HAND_JOINTS, RIGHT_HAND_JOINTS
+from pib3 import Robot
 
 with Robot(host="172.26.34.149") as robot:
     grip = 50.0  # 50% closed
-
-    # Apply to both hands
-    both_hands = {j: grip for j in LEFT_HAND_JOINTS + RIGHT_HAND_JOINTS}
-    robot.set_joints(both_hands)
+    robot.set_joints({"left_hand": grip, "right_hand": grip})
 ```

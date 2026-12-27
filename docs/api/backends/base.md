@@ -356,8 +356,8 @@ The [Audio System](../audio.md) page explains outputs, voices and recording.
 
 ## Groups of joints
 
-Where pib3 accepts several joints (`get_joints()`, on the robot also
-`set_motor_settings()` and others), it also takes the name of a group:
+Where pib3 accepts several joints (`set_joints()`, `get_joints()`, on the robot
+also `set_motor_settings()` and others), it also takes the name of a group:
 
 | Group | Joints |
 |-------|--------|
@@ -367,7 +367,11 @@ Where pib3 accepts several joints (`get_joints()`, on the robot also
 
 ```python
 pose = robot.get_joints("left_arm", unit="deg")
+
+robot.set_joints({"left_hand": 0, Joint.INDEX_LEFT: 100})   # a hand that points
 ```
+
+What you say about a single joint counts more than what you say about its group.
 
 All 26 joints: [Available Joints](../types.md#available-joints).
 

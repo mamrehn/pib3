@@ -123,6 +123,7 @@ def test_it_says_why_a_place_is_out_of_reach():
     assert "out of the left arm's reach" in far.reason
     assert np.linalg.norm(np.array(far.position) - [-900, -200, 400]) == pytest.approx(far.error_mm, abs=0.1)
     assert "through pib's body" in solve_ik("left", [0, 0, 300]).reason
+    assert "look like metres" in solve_ik("left", [-0.35, -0.2, 0.4]).reason
 
 
 def test_no_tolerance_means_as_close_as_possible():
