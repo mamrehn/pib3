@@ -1,74 +1,21 @@
 #!/usr/bin/env python3
-"""Convert Webots PIB proto file to URDF format for roboticstoolbox."""
+"""Convert pib's Webots description (``.proto``) to URDF, for RViz, PyBullet and others.
 
+An angle means the same in both: 0 in the URDF is 0 of the motor in Webots.
+"""
+
+import argparse
 import math
 import re
-import os
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Callable, Iterator, List, Optional, Tuple, Union
 
-# NOTE: The canonical format uses Webots motor radians directly.
+import numpy as np
 
-# --- Vector Math ---
+#: The description of pib that pib3 brings along.
+PACKAGED_PROTO = Path(__file__).resolve().parent.parent / "resources" / "pib.proto"
 
-def normalize(v):
-    """Normalize a 3D vector."""
-    norm = math.sqrt(sum(x*x for x in v))
-    if norm == 0:
-        return v
-    return [x/norm for x in v]
-
-def matrix_mul(R, v):
-    """Multiply 3x3 matrix R by 3D vector v."""
-    return [
-        sum(R[i][j] * v[j] for j in range(3))
-        for i in range(3)
-    ]
-
-def axis_angle_to_matrix(axis, angle):
-    """Convert axis-angle representation to 3x3 rotation matrix."""
-    x, y, z = normalize(axis)
-    c = math.cos(angle)
-    s = math.sin(angle)
-    C = 1 - c
-    return [
-        [x*x*C + c,   x*y*C - z*s, x*z*C + y*s],
-        [y*x*C + z*s, y*y*C + c,   y*z*C - x*s],
-        [z*x*C - y*s, z*y*C + x*s, z*z*C + c]
-    ]
-
-def matrix_mult_mat(A, B):
-    """Multiply two 3x3 matrices."""
-    C = [[0,0,0],[0,0,0],[0,0,0]]
-    for i in range(3):
-        for j in range(3):
-            C[i][j] = sum(A[i][k] * B[k][j] for k in range(3))
-    return C
-
-def matrix_transpose(R):
-    """Transpose a 3x3 matrix."""
-    return [[R[j][i] for j in range(3)] for i in range(3)]
-
-def matrix_to_rpy(R):
-    """Convert rotation matrix to roll-pitch-yaw (XYZ Euler angles)."""
-    pitch = math.atan2(-R[2][0], math.sqrt(R[0][0]**2 + R[1][0]**2))
-    if math.isclose(math.cos(pitch), 0.0):
-        roll = 0.0
-        yaw = math.atan2(R[1][2], R[1][1])
-    else:
-        roll = math.atan2(R[2][1], R[2][2])
-        yaw = math.atan2(R[1][0], R[0][0])
-    return [roll, pitch, yaw]
-
-def identity_matrix():
-    """Return 3x3 identity matrix."""
-    return [[1,0,0],[0,1,0],[0,0,1]]
-
-def vec_add(a, b):
-    """Add two 3D vectors."""
-    return [x+y for x, y in zip(a, b)]
-
-def vec_sub(a, b):
-    """Subtract two 3D vectors."""
-    return [x-y for x, y in zip(a, b)]
 
 # --- Parsing ---
 
@@ -86,14 +33,14 @@ def tokenize(text):
     i = 0
     n = len(text)
     while i < n:
-        if text[i].isspace():
+        if text[i].isspace() or text[i] == ',':       # VRML: a comma is a space
             i += 1
             continue
         if text[i] == '#':
             while i < n and text[i] != '\n':
                 i += 1
             continue
-        if text[i] in '{}[].':
+        if text[i] in '{}[]' or (text[i] == '.' and not text[i + 1:i + 2].isdigit()):
             tokens.append(text[i])
             i += 1
             continue
@@ -105,8 +52,9 @@ def tokenize(text):
             i = j + 1
             continue
         j = i
-        while j < n and (text[j].isalnum() or text[j] in '_-+.eE'):
+        while j < n and (text[j].isalnum() or text[j] in '_-+.'):
             j += 1
+        j = max(j, i + 1)
         tokens.append(text[i:j])
         i = j
     return tokens
@@ -154,8 +102,8 @@ def parse_proto(tokens):
             while idx < len(tokens) and tokens[idx] != '}':
                 field = tokens[idx]
                 idx += 1
-                if tokens[idx] == 'IS':
-                    idx += 3
+                if tokens[idx] == 'IS':        # the value is an argument of the proto
+                    idx += 2
                     continue
                 if tokens[idx] in ['DEF', 'USE', '['] or (idx+1 < len(tokens) and tokens[idx+1] == '{'):
                     node.fields[field] = parse_value()
@@ -173,7 +121,8 @@ def parse_proto(tokens):
                             break
                         if field in ['inertiaMatrix'] and len(vals)==6:
                             break
-                        if field in ['mass','name','url','maxVelocity','minPosition','maxPosition','maxTorque','roughness','metalness'] and len(vals)==1:
+                        if field in ['mass', 'name', 'url', 'maxVelocity', 'minPosition', 'maxPosition',
+                                     'maxTorque', 'roughness', 'metalness'] and len(vals)==1:
                             break
                         if idx < len(tokens) and tokens[idx][0].islower() and tokens[idx] not in ['TRUE','FALSE']:
                             if not re.match(r'^-?\d', tokens[idx]):
@@ -186,7 +135,7 @@ def parse_proto(tokens):
         idx += 1
     return parse_node()
 
-# --- URDF Generation ---
+# --- Geometry: poses are 4x4 matrices ---
 
 def get_vec3(node, field, default=None):
     """Extract a 3D vector from a node field."""
@@ -206,294 +155,224 @@ def get_rot(node, field):
             return [float(x) for x in v[:3]], float(v[3])
     return [0, 0, 1], 0
 
-def generate_urdf(robot_node):
+def _pose(rotation=None, translation=(0.0, 0.0, 0.0)) -> np.ndarray:
+    out = np.eye(4)
+    if rotation is not None:
+        out[:3, :3] = rotation
+    out[:3, 3] = translation
+    return out
+
+def _rotation(axis, angle: float) -> np.ndarray:
+    """The 3x3 matrix that turns by ``angle`` (radians) around ``axis``."""
+    length = np.linalg.norm(axis)
+    if not length:
+        return np.eye(3)
+    x, y, z = np.asarray(axis, dtype=float) / length
+    cross = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    return np.eye(3) + math.sin(angle) * cross + (1.0 - math.cos(angle)) * cross @ cross
+
+def _node_pose(node: Node) -> np.ndarray:
+    """Where a Solid or Transform is, seen from the node around it."""
+    return _pose(_rotation(*get_rot(node, "rotation")), get_vec3(node, "translation"))
+
+def _roll_pitch_yaw(rotation: np.ndarray) -> Tuple[float, float, float]:
+    """URDF's angles: the turns around the fixed x, then y, then z axis."""
+    flat = math.hypot(rotation[0, 0], rotation[1, 0])
+    pitch = math.atan2(-rotation[2, 0], flat)
+    if flat < 1e-6:                    # straight up or down, roll and yaw are the same turn
+        return 0.0, pitch, math.atan2(-rotation[0, 1], rotation[1, 1])
+    return math.atan2(rotation[2, 1], rotation[2, 2]), pitch, math.atan2(rotation[1, 0], rotation[0, 0])
+
+
+# --- URDF Generation ---
+
+def _numbers(values, digits: int = 9) -> str:
+    return " ".join(f"{round(float(v), digits) + 0.0:.9g}" for v in values)
+
+def _add_origin(element: ET.Element, pose: np.ndarray) -> None:
+    ET.SubElement(element, "origin", xyz=_numbers(pose[:3, 3]), rpy=_numbers(_roll_pitch_yaw(pose[:3, :3])))
+
+def _children(node: Node) -> List[Node]:
+    return [child for child in node.fields.get("children") or [] if isinstance(child, Node)]
+
+def _meshes(node: Node, pose: np.ndarray) -> Iterator[Tuple[str, np.ndarray]]:
+    """The mesh files of a Solid with their poses, without those of other Solids in it."""
+    for child in _children(node):
+        if child.type in ("Transform", "Pose", "Group"):
+            yield from _meshes(child, pose @ _node_pose(child))
+        elif child.type == "Shape":
+            geometry = child.fields.get("geometry")
+            if isinstance(geometry, Node) and geometry.type == "Mesh":
+                url = geometry.fields.get("url") or ""
+                yield (url[0] if isinstance(url, list) else url).replace('"', ""), pose
+
+
+class _UrdfWriter:
+    """Builds the URDF of one robot, link by link."""
+
+    def __init__(self, name: str, mesh_file: Callable[[str], str]):
+        self.robot = ET.Element("robot", name=name)
+        self._mesh_file = mesh_file
+        self._names: set = set()
+
+    def _unique(self, name: str) -> str:
+        """URDF needs a different name for every link and joint, Webots does not."""
+        unique, number = name, 2
+        while unique in self._names:
+            unique, number = f"{name}_{number}", number + 1
+        self._names.add(unique)
+        return unique
+
+    def add_link(self, solid: Node, name: str, shift: np.ndarray) -> None:
+        """A Solid and all that hangs on it.
+
+        ``shift`` is where the origin of the link is in the Solid: URDF wants
+        it on the axis of the joint that moves the link, Webots does not.
+        """
+        link = ET.SubElement(self.robot, "link", name=name)
+        to_link = _pose(translation=-shift)
+        for url, pose in _meshes(solid, to_link):
+            for kind in ("visual", "collision"):
+                element = ET.SubElement(link, kind)
+                _add_origin(element, pose)
+                ET.SubElement(ET.SubElement(element, "geometry"), "mesh", filename=self._mesh_file(url))
+        self._add_inertia(link, solid.fields.get("physics"), to_link)
+
+        for child in _children(solid):
+            if child.type == "HingeJoint":
+                self._add_hinge(child, name, to_link)
+            elif child.type == "Solid":            # fixed to this one, like the camera to the head
+                child_name = self._unique(str(child.fields.get("name", "link")).replace('"', ""))
+                self._add_joint(f"{child_name}_fixed", "fixed", name, child_name, to_link @ _node_pose(child))
+                self.add_link(child, child_name, np.zeros(3))
+
+    def _add_inertia(self, link: ET.Element, physics, to_link: np.ndarray) -> None:
+        if not isinstance(physics, Node) or float(physics.fields.get("mass") or -1.0) <= 0:
+            return
+        inertial = ET.SubElement(link, "inertial")
+        _add_origin(inertial, to_link @ _pose(translation=get_vec3(physics, "centerOfMass")))
+        ET.SubElement(inertial, "mass", value=str(physics.fields["mass"]))
+        given = physics.fields.get("inertiaMatrix")
+        values = [float(v) for v in given] if isinstance(given, list) and len(given) == 6 else [0.001] * 3 + [0.0] * 3
+        ET.SubElement(inertial, "inertia", {
+            name: f"{value:.6g}" for name, value in zip(("ixx", "iyy", "izz", "ixy", "ixz", "iyz"), values)})
+
+    def _add_joint(self, name: str, kind: str, parent: str, child: str, pose: np.ndarray) -> ET.Element:
+        joint = ET.SubElement(self.robot, "joint", name=self._unique(name), type=kind)
+        ET.SubElement(joint, "parent", link=parent)
+        ET.SubElement(joint, "child", link=child)
+        _add_origin(joint, pose)
+        return joint
+
+    def _add_hinge(self, hinge: Node, parent: str, to_parent_link: np.ndarray) -> None:
+        solid, parameters = hinge.fields.get("endPoint"), hinge.fields.get("jointParameters")
+        if not isinstance(solid, Node):
+            return
+        if not isinstance(parameters, Node):
+            parameters = Node("HingeJointParameters")
+        anchor, axis = np.array(get_vec3(parameters, "anchor")), np.array(get_vec3(parameters, "axis", [1, 0, 0]))
+        # Webots notes where the Solid is at the angle "position"; URDF wants to know it at 0.
+        back = _rotation(axis, -float(parameters.fields.get("position") or 0.0))
+        at_zero = _pose(back, anchor - back @ anchor) @ _node_pose(solid)
+
+        devices = hinge.fields.get("device") or []
+        motor = next((d for d in (devices if isinstance(devices, list) else [devices])
+                      if isinstance(d, Node) and d.type == "RotationalMotor"), Node("RotationalMotor"))
+        low, high = (float(motor.fields.get(name) or 0.0) for name in ("minPosition", "maxPosition"))
+        child = self._unique(str(solid.fields.get("name", "link")).replace('"', ""))
+        name = str(motor.fields.get("name", f"{child}_joint")).replace('"', "")
+
+        joint = self._add_joint(name, "revolute" if low < high else "continuous", parent, child,
+                                to_parent_link @ _pose(at_zero[:3, :3], anchor))
+        direction = at_zero[:3, :3].T @ axis
+        # Few digits: the Robotics Toolbox gets lost on an axis like "0 -2e-07 1".
+        ET.SubElement(joint, "axis", xyz=_numbers(direction / np.linalg.norm(direction), 5))
+        limits = {"effort": str(motor.fields.get("maxTorque", 10.0)),
+                  "velocity": str(motor.fields.get("maxVelocity", 10.0))}
+        if low < high:
+            limits.update(lower=_numbers([low]), upper=_numbers([high]))
+        ET.SubElement(joint, "limit", limits)
+        self.add_link(solid, child, at_zero[:3, :3].T @ (anchor - at_zero[:3, 3]))
+
+
+def generate_urdf(robot_node: Node, mesh_file: Callable[[str], str] = str) -> str:
     """Generate URDF from parsed Robot node.
+
+    Args:
+        robot_node: What :func:`parse_proto` returns.
+        mesh_file: Turns the address of a mesh in the proto into the one in
+            the URDF.
 
     Returns:
         The URDF XML as a string.
     """
-    lines = ['<?xml version="1.0"?>\n<robot name="pib">\n']
+    writer = _UrdfWriter("pib", mesh_file)
+    for child in _children(robot_node):
+        if child.type == "Solid":
+            writer.add_link(child, writer._unique("base_link"), np.zeros(3))
+            break
+    ET.indent(writer.robot)
+    return f'<?xml version="1.0"?>\n{ET.tostring(writer.robot, encoding="unicode")}\n'
 
-    if 'children' in robot_node.fields:
-        for child in robot_node.fields['children']:
-            if isinstance(child, Node) and child.type == 'Solid':
-                process_solid_as_link(
-                    lines,
-                    solid_node=child,
-                    link_name="base_link",
-                    parent_frame_origin=[0, 0, 0],
-                    parent_frame_rot=identity_matrix()
-                )
-                break
-
-    lines.append('</robot>\n')
-    return ''.join(lines)
-
-def process_solid_as_link(lines, solid_node, link_name, parent_frame_origin, parent_frame_rot):
-    """
-    Process a Webots Solid as a URDF link.
-
-    In Webots:
-    - Solid nodes contain visual geometry via Transform/Shape children
-    - Solid nodes contain HingeJoint children that connect to child Solids
-    - Each Solid has its own local frame defined by translation/rotation relative to parent
-
-    In URDF:
-    - Each link has its own frame
-    - Joint origin defines transform from parent link to child link
-    - Visual/collision origins are relative to the link frame
-
-    Args:
-        lines: List to accumulate URDF XML lines.
-        solid_node: The Webots Solid node
-        link_name: URDF link name
-        parent_frame_origin: Origin of parent frame in global coords
-        parent_frame_rot: Rotation matrix of parent frame
-    """
-    # Get solid's local transform (relative to its parent)
-    solid_trans = get_vec3(solid_node, 'translation')
-    solid_rot_axis, solid_rot_angle = get_rot(solid_node, 'rotation')
-    solid_rot = axis_angle_to_matrix(solid_rot_axis, solid_rot_angle)
-
-    # Compute solid's global position and orientation
-    solid_global_pos = vec_add(parent_frame_origin, matrix_mul(parent_frame_rot, solid_trans))
-    solid_global_rot = matrix_mult_mat(parent_frame_rot, solid_rot)
-
-    link_frame_origin = solid_global_pos
-    link_frame_rot = solid_global_rot
-
-    lines.append(f'  <link name="{link_name}">\n')
-
-    # Process visual/collision geometry
-    if 'children' in solid_node.fields:
-        for c in solid_node.fields.get('children', []):
-            process_visual_element(lines, c, link_frame_origin, link_frame_rot, link_frame_origin, link_frame_rot)
-
-    # Add inertial properties if physics is defined
-    if 'physics' in solid_node.fields:
-        phys = solid_node.fields['physics']
-        if isinstance(phys, Node):
-            mass = float(phys.fields.get('mass', 1.0))
-            com_local = get_vec3(phys, 'centerOfMass')
-            lines.append(f'    <inertial>\n')
-            lines.append(f'      <origin xyz="{com_local[0]} {com_local[1]} {com_local[2]}" rpy="0 0 0"/>\n')
-            lines.append(f'      <mass value="{mass}"/>\n')
-            lines.append(f'      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>\n')
-            lines.append(f'    </inertial>\n')
-
-    lines.append(f'  </link>\n')
-
-    # Process HingeJoint children
-    if 'children' in solid_node.fields:
-        for c in solid_node.fields.get('children', []):
-            if isinstance(c, Node) and c.type == 'HingeJoint':
-                process_hinge_joint(lines, c, link_name, link_frame_origin, link_frame_rot)
-
-def process_visual_element(lines, node, current_pos, current_rot, link_origin, link_rot):
-    """
-    Recursively process visual elements (Transform, Shape) and add to URDF.
-
-    current_pos/current_rot: Current accumulated transform in global space
-    link_origin/link_rot: The link's frame in global space (for computing relative transform)
-    """
-    if not isinstance(node, Node):
-        return
-
-    if node.type == 'Transform':
-        t_trans = get_vec3(node, 'translation')
-        t_ax, t_ang = get_rot(node, 'rotation')
-        t_rot = axis_angle_to_matrix(t_ax, t_ang)
-
-        new_pos = vec_add(current_pos, matrix_mul(current_rot, t_trans))
-        new_rot = matrix_mult_mat(current_rot, t_rot)
-
-        if 'children' in node.fields:
-            for c in node.fields.get('children', []):
-                process_visual_element(lines, c, new_pos, new_rot, link_origin, link_rot)
-
-    elif node.type == 'Shape':
-        add_visual_to_urdf(lines, node, current_pos, current_rot, link_origin, link_rot)
-
-    elif node.type == 'Solid':
-        pass
-
-    elif node.type == 'HingeJoint':
-        pass
-
-def add_visual_to_urdf(lines, shape_node, global_pos, global_rot, link_origin, link_rot):
-    """Add a visual/collision element to URDF from a Shape node."""
-    geo = None
-    if 'geometry' in shape_node.fields:
-        g = shape_node.fields['geometry']
-        if isinstance(g, Node) and g.type == 'Mesh':
-            url = g.fields.get('url', '').replace('"', '')
-            if '/pibsim_webots/' in url:
-                url = os.path.join(os.getcwd(), 'pibsim_webots', url.split('/pibsim_webots/')[1])
-            elif '/ros2_ws/pibsim_webots/' in url:
-                url = os.path.join(os.getcwd(), 'pibsim_webots', url.split('/ros2_ws/pibsim_webots/')[1])
-            elif '/app/ros2_ws/pibsim_webots/' in url:
-                url = os.path.join(os.getcwd(), 'pibsim_webots', url.split('/app/ros2_ws/pibsim_webots/')[1])
-            geo = f'<mesh filename="{url}"/>'
-
-    if geo:
-        link_rot_inv = matrix_transpose(link_rot)
-        rel_pos = matrix_mul(link_rot_inv, vec_sub(global_pos, link_origin))
-        rel_rot = matrix_mult_mat(link_rot_inv, global_rot)
-        rpy = matrix_to_rpy(rel_rot)
-
-        lines.append(f'    <visual>\n')
-        lines.append(f'      <origin xyz="{rel_pos[0]} {rel_pos[1]} {rel_pos[2]}" rpy="{rpy[0]} {rpy[1]} {rpy[2]}"/>\n')
-        lines.append(f'      <geometry>{geo}</geometry>\n')
-        lines.append(f'    </visual>\n')
-        lines.append(f'    <collision>\n')
-        lines.append(f'      <origin xyz="{rel_pos[0]} {rel_pos[1]} {rel_pos[2]}" rpy="{rpy[0]} {rpy[1]} {rpy[2]}"/>\n')
-        lines.append(f'      <geometry>{geo}</geometry>\n')
-        lines.append(f'    </collision>\n')
-
-def process_hinge_joint(lines, joint_node, parent_link_name, parent_link_origin, parent_link_rot, WEBOTS_URDF_OFFSET=-1.0):
-    """
-    Process a HingeJoint and its endpoint Solid.
-
-    In Webots:
-    - HingeJoint has anchor and axis in the PARENT solid's frame
-    - endPoint Solid has translation/rotation relative to anchor point (at q=0)
-
-    In URDF:
-    - Joint origin is transform from parent link frame to joint frame
-    - Axis is defined in the joint frame (which equals child link frame at q=0)
-    """
-    jp = joint_node.fields.get('jointParameters')
-    if not isinstance(jp, Node):
-        return
-
-    anchor_local = get_vec3(jp, 'anchor')
-    axis_local = get_vec3(jp, 'axis', [0, 0, 1])
-
-    jname = "joint"
-    min_position = 0.0
-    max_position = 1.5708
-    max_velocity = 20.0
-    max_effort = 10.0
-
-    if 'device' in joint_node.fields:
-        devices = joint_node.fields['device']
-        if isinstance(devices, list):
-            for d in devices:
-                if isinstance(d, Node) and d.type == 'RotationalMotor':
-                    jname = d.fields.get('name', '"joint"').replace('"', '')
-                    if 'minPosition' in d.fields:
-                        min_position = float(d.fields['minPosition'])
-                    if 'maxPosition' in d.fields:
-                        max_position = float(d.fields['maxPosition'])
-                    if 'maxVelocity' in d.fields:
-                        max_velocity = float(d.fields['maxVelocity'])
-                    if 'maxTorque' in d.fields:
-                        max_effort = float(d.fields['maxTorque'])
-                    break
-
-    ep = joint_node.fields.get('endPoint')
-    if not isinstance(ep, Node):
-        return
-
-    child_link_name = ep.fields.get('name', f'"{jname}_link"').replace('"', '')
-
-    ep_trans = get_vec3(ep, 'translation')
-    ep_rot_axis, ep_rot_angle = get_rot(ep, 'rotation')
-    ep_rot = axis_angle_to_matrix(ep_rot_axis, ep_rot_angle)
-
-    anchor_global = vec_add(parent_link_origin, matrix_mul(parent_link_rot, anchor_local))
-    axis_global = normalize(matrix_mul(parent_link_rot, axis_local))
-
-    child_global_pos = vec_add(parent_link_origin, matrix_mul(parent_link_rot, ep_trans))
-    child_global_rot = matrix_mult_mat(parent_link_rot, ep_rot)
-
-    joint_pos = anchor_local
-
-    parent_rot_inv = matrix_transpose(parent_link_rot)
-    relative_rot = matrix_mult_mat(parent_rot_inv, child_global_rot)
-
-    axis_in_relative = normalize(matrix_mul(matrix_transpose(relative_rot), axis_local))
-    offset_rot = axis_angle_to_matrix(axis_in_relative, WEBOTS_URDF_OFFSET)
-
-    adjusted_relative_rot = matrix_mult_mat(relative_rot, offset_rot)
-    joint_rpy = matrix_to_rpy(adjusted_relative_rot)
-
-    adjusted_child_rot = matrix_mult_mat(parent_link_rot, adjusted_relative_rot)
-    adjusted_child_rot_inv = matrix_transpose(adjusted_child_rot)
-    axis_in_child = normalize(matrix_mul(adjusted_child_rot_inv, matrix_mul(parent_link_rot, axis_local)))
-
-    lines.append(f'  <joint name="{jname}" type="revolute">\n')
-    lines.append(f'    <parent link="{parent_link_name}"/>\n')
-    lines.append(f'    <child link="{child_link_name}"/>\n')
-    lines.append(f'    <origin xyz="{joint_pos[0]} {joint_pos[1]} {joint_pos[2]}" rpy="{joint_rpy[0]} {joint_rpy[1]} {joint_rpy[2]}"/>\n')
-    lines.append(f'    <axis xyz="{axis_in_child[0]} {axis_in_child[1]} {axis_in_child[2]}"/>\n')
-    lines.append(f'    <limit lower="{min_position}" upper="{max_position}" effort="{max_effort}" velocity="{max_velocity}"/>\n')
-    lines.append(f'  </joint>\n')
-
-    process_solid_as_link(
-        lines,
-        solid_node=ep,
-        link_name=child_link_name,
-        parent_frame_origin=parent_link_origin,
-        parent_frame_rot=parent_link_rot
-    )
 
 def convert_proto_to_urdf(
-    proto_path: str = "pibsim_webots/protos/pib.proto",
-    urdf_path: str = "pib_model.urdf",
+    proto_path: Optional[Union[str, Path]] = None,
+    urdf_path: Union[str, Path] = "pib_model.urdf",
 ) -> str:
     """
-    Convert a Webots .proto file to URDF format.
+    Convert a Webots proto file to URDF.
 
-    This is a preprocessing tool for regenerating the URDF from the
-    original Webots robot definition file.
+    Joints keep their names, limits and angles: 0 in the URDF is 0 of the motor
+    in Webots.
 
     Args:
-        proto_path: Path to the Webots .proto file.
-        urdf_path: Path to write the output URDF file.
+        proto_path: The Webots proto file. None: the pib that pib3 brings along.
+        urdf_path: Where to write the URDF. Meshes in the same folder or below
+            get relative paths, others absolute ones.
 
     Returns:
         The generated URDF as a string.
 
     Raises:
-        FileNotFoundError: If proto_path doesn't exist.
+        FileNotFoundError: If proto file does not exist.
 
     Examples:
         >>> from pib3.tools import convert_proto_to_urdf
-        >>> urdf = convert_proto_to_urdf(
-        ...     "pibsim_webots/protos/pib.proto",
-        ...     "pib_model.urdf"
-        ... )
+        >>> urdf = convert_proto_to_urdf()                    # writes pib_model.urdf
+        >>> urdf = convert_proto_to_urdf("my_pib.proto", "my_pib.urdf")
     """
-    if not os.path.exists(proto_path):
-        raise FileNotFoundError(f"Proto file not found: {proto_path}")
+    proto = Path(PACKAGED_PROTO if proto_path is None else proto_path)
+    if not proto.exists():
+        raise FileNotFoundError(f"Proto file not found: {proto}")
+    target = Path(urdf_path).resolve()
 
-    print(f"Reading proto file: {proto_path}")
-    with open(proto_path) as f:
-        text = f.read()
+    def mesh_file(url: str) -> str:
+        places = [proto.parent / url, proto.parent / "stl" / Path(url).name]
+        if "/pibsim_webots/" in url:
+            places.append(Path("pibsim_webots") / url.split("/pibsim_webots/")[1])
+        found = next((place.resolve() for place in places if place.is_file()), None)
+        if found is None:
+            return url
+        return (found.relative_to(target.parent) if target.parent in found.parents else found).as_posix()
 
-    print("Parsing proto file...")
-    robot_node = parse_proto(tokenize(text))
-
-    print("Generating URDF...")
-    urdf_str = generate_urdf(robot_node)
-
-    with open(urdf_path, "w") as f:
-        f.write(urdf_str)
-
-    print(f"URDF generated: {urdf_path}")
-
-    joint_count = urdf_str.count('<joint name=')
-    link_count = urdf_str.count('<link name=')
-    print(f"Generated {link_count} links and {joint_count} joints")
-
-    return urdf_str
+    urdf = generate_urdf(parse_proto(tokenize(proto.read_text(encoding="utf-8"))), mesh_file)
+    target.write_text(urdf, encoding="utf-8")
+    return urdf
 
 
-def main():
-    """Main function to convert proto to URDF."""
-    convert_proto_to_urdf()
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="python -m pib3.tools.proto_converter",
+        description="Convert a Webots proto file to URDF.")
+    parser.add_argument("proto", nargs="?", help="the proto file (default: the pib that pib3 brings along)")
+    parser.add_argument("urdf", nargs="?", default="pib_model.urdf", help="the file to write (default: pib_model.urdf)")
+    args = parser.parse_args()
+    try:
+        urdf = convert_proto_to_urdf(args.proto, args.urdf)
+    except OSError as exc:
+        parser.exit(1, f"{exc}\n")
+    print(f"{args.urdf}: {urdf.count('<link name=')} links and {urdf.count('<joint name=')} joints")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

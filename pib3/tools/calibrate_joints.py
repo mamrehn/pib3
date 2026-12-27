@@ -86,7 +86,7 @@ def load_existing_config() -> Dict:
     """Load existing joint limits config."""
     config_path = get_config_path()
     if config_path.exists():
-        with open(config_path, "r") as f:
+        with open(config_path, encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
     return {}
 
@@ -140,11 +140,11 @@ def save_config(config: Dict) -> None:
                 lines.append(f"    max: {max_str}")
             else:
                 lines.append(f"  {joint}:")
-                lines.append(f"    min: null  # Not calibrated")
-                lines.append(f"    max: null  # Not calibrated")
+                lines.append("    min: null  # Not calibrated")
+                lines.append("    max: null  # Not calibrated")
         lines.append("")
 
-    with open(config_path, "w") as f:
+    with open(config_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
     # Clear the joint limits cache so new values are used immediately
