@@ -8,16 +8,15 @@ Joint angle units and conversions across different components.
 |---------|------|-----------------|
 | Canonical (Trajectory/Webots) | radians | -π/2 to +π/2 |
 | User API (default) | percentage | 0% to 100% |
-
-| Real robot (ROS) | centidegrees | -9000 to +9000 |
+| Real robot (ROS, servo bricklets) | centidegrees | -9000 to +9000 |
 
 ## Percentage System
 
 The percentage system provides an intuitive interface for joint control:
 
-- **0%**: Joint at minimum limit (fully closed/back)
-- **50%**: Joint at midpoint
-- **100%**: Joint at maximum limit (fully open/forward)
+- **0%**: one end of the joint's range (fingers closed, head far left)
+- **50%**: the middle
+- **100%**: the other end (fingers open, head far right)
 
 ```python
 from pib3 import Robot, Joint
@@ -26,15 +25,14 @@ with Robot() as robot:
     # Move to middle position
     robot.set_joint(Joint.ELBOW_LEFT, 50.0)
 
-    # Fully extend
-    robot.set_joint(Joint.ELBOW_LEFT, 100.0)
-
-    # Fully retract
+    # From one end of its range to the other
     robot.set_joint(Joint.ELBOW_LEFT, 0.0)
+    robot.set_joint(Joint.ELBOW_LEFT, 100.0)
 ```
 
-!!! note "Calibration Required"
-    The percentage system requires calibrated joint limits. See the [Calibration Guide](../getting-started/calibration.md).
+!!! note "What 0 and 100 mean on your robot"
+    pib3 ships the ranges that the robot's own software uses. A robot whose
+    joints reach less far can be [calibrated](../getting-started/calibration.md).
 
 ### Conversion Formula
 
@@ -71,22 +69,7 @@ The canonical format uses **Webots motor radians** directly. This is the native 
 
 Webots motors use sensible radian ranges (e.g., -π/2 to +π/2 for the head motor).
 
-### No Offset for Webots
-
-The `WebotsBackend` uses the canonical format directly:
-
-```python
-class WebotsBackend(RobotBackend):
-    WEBOTS_OFFSET = 0.0  # No conversion needed
-
-    def _to_backend_format(self, radians):
-        return radians  # Identity
-
-    def _from_backend_format(self, values):
-        return values  # Identity
-```
-
-
+The `WebotsBackend` therefore uses them as they are. Only the fingers differ between the two robots: in Webots they bend from 0 (open) to π/2 (closed), on the real robot from +π/2 (open) to -π/2 (closed). Percent means the same on both, and `run_trajectory()` converts the fingers.
 
 ## Real Robot (ROS) Format
 
@@ -106,18 +89,7 @@ centidegrees = radians * (180 / π) * 100
 | π/2 | 90° | 9000 |
 | π | 180° | 18000 |
 
-### Handled Automatically
-
-The `RealRobotBackend` converts automatically:
-
-```python
-class RealRobotBackend(RobotBackend):
-    def _to_backend_format(self, radians):
-        return np.round(np.degrees(radians) * 100).astype(int)
-
-    def _from_backend_format(self, centidegrees):
-        return np.radians(np.array(centidegrees) / 100.0)
-```
+`Robot` converts by itself; you only see centidegrees in raw ROS messages.
 
 ## Trajectory Format
 
@@ -137,19 +109,8 @@ Trajectories are stored in **canonical Webots motor radians**:
 
 Backends convert to their native format when executing:
 
-- **Webots**: Uses waypoints directly (no conversion)
-
-- **Real Robot**: Converts to centidegrees
-
-## Comparison Table
-
-| Operation | Webots | Real Robot |
-|-----------|-------|--------|------------|
-| Internal storage | radians | radians | radians |
-| Backend conversion | -1.0 rad | none | to centideg |
-| Position sensor | +1.0 rad | none | from centideg |
-| API (percentage) | ✓ | ✓ | ✓ |
-| API (radians) | ✓ | ✓ | ✓ |
+- **Webots**: uses the waypoints directly
+- **Real robot**: converts the fingers to its own range, then everything to centidegrees
 
 ## Code Examples
 
@@ -171,36 +132,23 @@ def demonstrate_units(backend):
     pos_rad = backend.get_joint(Joint.ELBOW_LEFT, unit="rad")
     print(f"Radians: {pos_rad:.3f}")
 
-# Works the same with both backends
-
-
+# Works the same with pib3.Webots()
 with Robot(host="172.26.34.149") as robot:
     demonstrate_units(robot)
 ```
 
 ### Manual Conversion
 
+Rarely needed: read the position in the other unit instead. If you do need the ranges:
+
 ```python
-from pib3.backends.base import RobotBackend
 import math
+from pib3.backends.base import load_joint_limits
 
-# If you need manual conversion (rarely needed)
-def manual_convert():
-    # Get calibration data
-    limits = RobotBackend.JOINT_LIMITS  # Dict of {name: (min, max)}
+limits = load_joint_limits("joint_limits_robot.yaml")      # or joint_limits_webots.yaml
+elbow = limits["elbow_left"]                               # {"min": ..., "max": ...} in radians
 
-    joint = "elbow_left"
-    min_rad, max_rad = limits[joint]
-
-    # Percent to radians
-    percent = 75.0
-    radians = min_rad + (percent / 100.0) * (max_rad - min_rad)
-
-    # Radians to degrees
-    degrees = math.degrees(radians)
-
-    # To centidegrees (for ROS)
-    centideg = int(degrees * 100)
-
-    print(f"{percent}% = {radians:.3f} rad = {degrees:.1f}° = {centideg} centideg")
+percent = 75.0
+radians = elbow["min"] + percent / 100 * (elbow["max"] - elbow["min"])
+print(f"{percent}% = {radians:.3f} rad = {math.degrees(radians):.1f}°")
 ```

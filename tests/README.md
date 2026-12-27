@@ -1,73 +1,42 @@
 # Tests & Diagnostic Tools
 
-This directory contains test scripts and diagnostic tools for **pib3 framework developers**.
+For people who work **on** pib3. If you want to use it, start with the [`examples/`](../examples/) instead.
 
-These scripts are used to verify framework functionality and troubleshoot issues. They are not intended as user examples to build upon.
-
-## Directory Structure
-
-```
-tests/
-├── README.md                       # This file
-├── diagnose_connection.py          # Connection troubleshooting tool
-├── read_servo_calibration.py       # Read servo hardware calibration
-├── test_low_latency.py             # Tests direct Tinkerforge motor control
-├── test_tinkerforge_optimization.py # Unit tests for Tinkerforge internals
-└── ...
-```
-
-## Running Tests & Tools
-
-### Connection Diagnostic
-
-Troubleshoots connection issues to the robot:
+## The Tests
 
 ```bash
-python tests/diagnose_connection.py --host 172.26.34.149
-python tests/diagnose_connection.py --host 172.26.34.149 --port 9090
+pip install -e ".[dev]"
+pytest                      # everything, about a minute
+pytest -n 4                 # in parallel (pip install pytest-xdist)
+pytest tests/test_safety.py # one file
 ```
 
-Checks:
-1. Network ping
-2. TCP port connectivity
-3. Rosbridge WebSocket protocol
+They need neither a robot nor Webots, play no sound and open no window.
 
-### Direct Motor Control Test
+| File | What it checks |
+|------|----------------|
+| `test_backend_api.py` | Moving and reading joints: units, limits, speed, waiting |
+| `test_robot_network.py` | The real robot's side over real sockets: lost connections, several programs, motors, audio, `diagnose()` |
+| `test_robot_ai.py` | Camera, AI models and their results |
+| `test_safety.py` | Emergency stop: keys, window, `pib3-estop` |
+| `test_tinkerforge_optimization.py` | Direct control of the servos |
+| `test_webots_motion.py`, `test_webots_camera.py`, `test_sim_hands.py` | Webots: movements, camera, AI, hands |
+| `test_trajectory.py` | From a picture to joint angles |
+| `test_audio.py` | Playing, recording, speech |
+| `test_examples.py` | Every program in `examples/` runs |
+| `test_docs.py` | The code on the documentation pages and in the docstrings is valid |
 
-Tests direct Tinkerforge motor control (default mode, bypasses ROS):
+Two helpers stand in for the hardware:
 
-```bash
-# Test elbow motors (default)
-python tests/test_low_latency.py --host 172.26.34.149
+- **`fake_robot.py`** is a small pib on local ports: rosbridge, Tinkerforge's brick daemon with moving servos, pib-api, audio and camera. pib3 talks to it with the real network packages.
+- **`fake_webots.py`** replaces Webots' `controller` module, with motors, sensors, camera and simulated time.
 
-# Test hand motors
-python tests/test_low_latency.py --host 172.26.34.149 --motors hands
+## Tools for a Real Robot
 
-# Test only left hand
-python tests/test_low_latency.py --host 172.26.34.149 --motors hands-left
+They move nothing, unless noted. `--host` may be left out if the environment variable `PIB3_HOST` names the robot.
 
-# Skip ROS topic check
-python tests/test_low_latency.py --host 172.26.34.149 --skip-ros-check
-```
-
-Available motor groups: `elbows`, `elbows-left`, `elbows-right`, `hands`, `hands-left`, `hands-right`, `all`.
-
-### Unit Tests
-
-```bash
-python -m pytest tests/test_tinkerforge_optimization.py
-```
-
-## For Users
-
-If you're looking for **example code** to learn from and build upon, see the `examples/` directory instead:
-
-```
-examples/
-├── basic_joint_control.py       # Joint control basics
-├── camera_ai_imu_example.py     # Camera and sensor usage
-├── audio_play_speak_and_record.py  # Audio features
-├── trajectory_playback.py       # Trajectory generation & playback
-├── scan_and_draw.py             # Full sense-plan-act demo
-└── ...
-```
+| Command | What it does |
+|---------|--------------|
+| `python tests/diagnose_connection.py --host 172.26.34.149` | Checks connection, motors, camera and sound, and says what is wrong. The same as `pib3-diagnose` |
+| `python tests/read_servo_calibration.py --host 172.26.34.149` | Prints the settings stored in the servo bricklets |
+| `python tests/test_low_latency.py --host 172.26.34.149` | **Moves** the elbows (or `--motors hands`) by direct control, and measures how long it takes |

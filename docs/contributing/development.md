@@ -58,21 +58,35 @@ pytest
 pytest --cov=pib3 --cov-report=html
 ```
 
+The tests need neither a robot nor Webots, play no sound and open no window.
+
 ## Project Structure
 
 ```
 pib3/
-├── pib3/              # Source code
-│   ├── __init__.py      # Public API
-│   ├── config.py        # Configuration classes
-│   ├── types.py         # Core types
-│   ├── image.py         # Image processing
-│   ├── trajectory.py    # Trajectory generation
-│   ├── backends/        # Robot backends
-│   └── resources/       # Bundled assets (URDF, STL)
-├── tests/               # Test files
-├── docs/                # Documentation
-└── pyproject.toml       # Package configuration
+├── pib3/                    # Source code
+│   ├── __init__.py            # Public API
+│   ├── config.py              # Configuration classes
+│   ├── types.py               # Joint, HandPose, Sketch, ...
+│   ├── image.py               # Picture -> strokes
+│   ├── trajectory.py          # Strokes -> joint positions (IK)
+│   ├── dh_model.py            # Geometry of the arms
+│   ├── safety.py              # Emergency stop: keys, stop button
+│   ├── backends/
+│   │   ├── base.py              # What Robot and Webots have in common
+│   │   ├── robot.py             # The real robot
+│   │   ├── rosbridge.py         # Its network connection
+│   │   ├── webots.py            # The simulated robot
+│   │   ├── camera.py            # Images and AI results
+│   │   ├── sim_ai.py            # AI models for Webots, on your computer
+│   │   ├── audio.py             # Sound and speech
+│   │   └── hints.py             # diagnose() and hints, German and English
+│   ├── tools/                 # Command-line tools
+│   └── resources/             # Joint limits, URDF, meshes
+├── examples/                # Programs to run and change
+├── tests/                   # Tests, with a simulated robot and a fake Webots
+├── docs/                    # This documentation
+└── pyproject.toml           # Package configuration
 ```
 
 ## Development Workflow
@@ -91,7 +105,7 @@ git checkout -b feature/your-feature-name
 
 ### 2. Make Changes
 
-Edit code, add tests, update documentation as needed.
+Edit code, add tests, update documentation as needed. [Code Style](code-style.md) describes how pib3 is written, and how it is tested without a robot.
 
 ### 3. Run Tests
 
@@ -99,8 +113,11 @@ Edit code, add tests, update documentation as needed.
 # Run all tests
 pytest
 
+# In parallel (pip install pytest-xdist)
+pytest -n 4
+
 # Run specific test file
-pytest tests/test_trajectory.py
+pytest tests/test_safety.py
 
 # Run with verbose output
 pytest -v
@@ -112,21 +129,18 @@ pytest -k "test_sketch"
 ### 4. Check Code Quality
 
 ```bash
-# Format code (if using black)
-black pib3 tests
+# Find mistakes such as unknown names and unused imports
+ruff check --select F,E9 pib3 examples tests
 
-# Check types (if using mypy)
+# Check types
 mypy pib3
-
-# Lint (if using ruff)
-ruff check pib3
 ```
 
 ### 5. Commit and Push
 
 ```bash
-git add .
-git commit -m "feat: Add your feature description"
+git add pib3/the_file_you_changed.py tests/its_test.py
+git commit -m "Describe the change from the user's point of view"
 git push origin feature/your-feature-name
 ```
 
@@ -138,7 +152,7 @@ Go to GitHub and create a pull request from your branch.
 
 ```bash
 # Install docs dependencies
-pip install mkdocs-material mkdocstrings[python]
+pip install mkdocs-material "mkdocstrings[python]" pymdown-extensions
 
 # Serve documentation locally
 mkdocs serve
@@ -146,40 +160,29 @@ mkdocs serve
 # Open http://localhost:8000 in browser
 ```
 
-## Testing with Hardware
-
-
+## Testing with Webots and a Robot
 
 ### Webots Simulator
 
-1. Install [Webots](https://cyberbotics.com/)
-2. Open a PIB world file
-3. Set controller to your test script
+Set up a project as described under [Webots](../api/backends/webots.md), and use `examples/webots_camera_check.py` as the controller. It checks movements, camera, AI and IMU, and prints one line per check.
 
 ### Real Robot
 
 ```bash
-# Test connection (requires robot on network)
-python -c "
-from pib3 import Robot
-robot = Robot(host='172.26.34.149', timeout=5.0)
-try:
-    robot.connect()
-    print('Connected!')
-    robot.disconnect()
-except Exception as e:
-    print(f'Connection failed: {e}')
-"
+export PIB3_HOST=172.26.34.149      # Windows: set PIB3_HOST=172.26.34.149
+python tests/diagnose_connection.py
 ```
+
+It moves nothing. It prints what works and what does not: network, motor current, motors, camera.
 
 ## Common Tasks
 
 ### Adding a New Feature
 
 1. Create feature branch
-2. Write tests first (TDD encouraged)
-3. Implement feature
-4. Add documentation
+2. Write tests first
+3. Implement feature: for both robots, or say in the docstring for which one
+4. Add documentation, and an entry in `CHANGELOG.md`
 5. Submit PR
 
 ### Fixing a Bug
@@ -211,9 +214,17 @@ python -m pib3.tools.proto_converter
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
-| `PIB_ROBOT_HOST` | Default robot IP | 172.26.34.149 |
-| `PIB_ROBOT_PORT` | Default rosbridge port | 9090 |
-| `PIB_DEBUG` | Enable debug logging | false |
+| `PIB3_HOST` | Address of the robot for `Robot()` and the tools without `--host` | 172.26.34.149 |
+| `PIB3_LANG` | Language of hints and `diagnose()`: `de` or `en` | the computer's language |
+| `PIB3_WEIGHTS_DIR` | Folder in which `Webots` looks for AI model files first | none |
+
+To see what pib3 does in detail, turn on Python's debug messages:
+
+```python
+import logging
+
+logging.basicConfig(level=logging.DEBUG)
+```
 
 ## Troubleshooting
 
@@ -240,9 +251,9 @@ pytest tests/test_file.py::test_function -v
 ### Documentation Build Errors
 
 ```bash
-# Check mkdocs config
+# Shows broken links and unknown names as errors
 mkdocs build --strict
 
-# Common issue: missing docstring
-# Solution: Add docstrings to all public functions
+# Checks the code on all pages
+pytest tests/test_docs.py
 ```

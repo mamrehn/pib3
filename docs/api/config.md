@@ -184,7 +184,7 @@ image = ImageConfig(
 
 | Parameter | Default | Range | Notes |
 |-----------|---------|-------|-------|
-| `threshold` | 128 | 0-255 | Lower = more sensitive |
+| `threshold` | 128 | 0-255 | Higher = lighter strokes count, too |
 | `auto_foreground` | True | - | Auto-detect dark/light |
 | `simplify_tolerance` | 2.0 | 0.5-5.0 | Higher = simpler |
 | `min_contour_length` | 10 | 5-50 | Filter small contours |
@@ -196,91 +196,51 @@ image = ImageConfig(
 
 ## RobotConfig
 
-Configuration for real robot connection.
-
-::: pib3.config.RobotConfig
-    options:
-      show_root_heading: true
-      show_source: true
-
-### Usage
+Everything `Robot(...)` takes, as an object. Use it to keep the settings of a
+robot in one place:
 
 ```python
 from pib3 import RobotConfig
 from pib3.backends import RealRobotBackend
 
-# Default settings
-config = RobotConfig()
+config = RobotConfig(host="192.168.1.100", timeout=10.0)
 
-# Custom connection
-config = RobotConfig(
-    host="192.168.1.100",
-    port=9090,
-    timeout=10.0,
-)
-
-# Create backend from config
-robot = RealRobotBackend.from_config(config)
+with RealRobotBackend.from_config(config) as robot:
+    robot.go_home()
 ```
+
+Often the address is all you need. Set the environment variable `PIB3_HOST`
+once, and `Robot()`, the examples and the command-line tools use it.
+
+::: pib3.config.RobotConfig
+    options:
+      show_root_heading: true
+      show_source: false
 
 ---
 
 ## LowLatencyConfig
 
-Configuration for direct Tinkerforge motor control, bypassing ROS.
+Details of the [direct motor control](../tutorials/low-latency-mode.md). Direct
+control works without any of this; it is for robots whose brick daemon or
+pib-api has another port, or whose wiring differs.
+
+```python
+from pib3 import LowLatencyConfig, Robot
+
+robot = Robot(
+    host="172.26.34.149",
+    low_latency=LowLatencyConfig(tinkerforge_port=4224),
+)
+```
+
+`motor_mode="ros"` switches direct control off:
+
+```python
+robot = Robot(host="172.26.34.149", motor_mode="ros")
+```
 
 ::: pib3.config.LowLatencyConfig
     options:
       show_root_heading: true
-      show_source: true
-
-### Usage
-
-Direct Tinkerforge motor control is enabled by default (`enabled=True`)
-with auto-discovery (`motor_mapping=None`). Most users don't need to
-configure `LowLatencyConfig` directly -- just use `Robot(host="...")`.
-
-For advanced use cases:
-
-```python
-from pib3 import LowLatencyConfig, RobotConfig
-from pib3.backends import RealRobotBackend
-
-# Custom Tinkerforge settings
-config = RobotConfig(
-    host="172.26.34.149",
-    low_latency=LowLatencyConfig(
-        tinkerforge_port=4224,  # Non-standard port
-    ),
-)
-
-robot = RealRobotBackend.from_config(config)
-```
-
-To disable direct control and use ROS for motors:
-
-```python
-from pib3 import Robot
-
-robot = Robot(host="172.26.34.149", motor_mode="ros")
-```
-
-### Parameter Guide
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `enabled` | `True` | Enable direct Tinkerforge control |
-| `tinkerforge_host` | `None` | Daemon host (defaults to robot IP) |
-| `tinkerforge_port` | `4223` | Daemon port |
-| `motor_mapping` | `None` | Maps motor names to `(uid, channel)`. `None` = auto-discover. |
-| `sync_to_ros` | `True` | Update local cache after commands |
-| `command_timeout` | `0.5` | Command timeout in seconds |
-
-### Performance
-
-| Mode | Latency | Use Case |
-|------|---------|----------|
-| Standard (ROS) | 100-200ms | Trajectory playback |
-| Low-latency | 5-20ms | Real-time control |
-
-See the [Low-Latency Tutorial](../tutorials/low-latency-mode.md) for complete examples.
+      show_source: false

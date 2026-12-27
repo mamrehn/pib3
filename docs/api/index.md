@@ -56,9 +56,9 @@ pib3
 | [`generate_trajectory()`](trajectory.md#pib3.generate_trajectory) | Convert image directly to trajectory |
 | [`image_to_sketch()`](image.md#pib3.image.image_to_sketch) | Convert image to 2D strokes |
 | [`sketch_to_trajectory()`](trajectory.md#pib3.trajectory.sketch_to_trajectory) | Convert strokes to 3D trajectory |
-| [`play_audio()`](audio.md#play_audio) | Play raw audio data |
-| [`play_file()`](audio.md#play_file) | Play audio from WAV file |
-| [`speak()`](audio.md#speak) | Text-to-speech synthesis |
+| [`play_audio()`](backends/base.md#pib3.backends.base.RobotBackend.play_audio) | Play raw audio data |
+| [`play_file()`](backends/base.md#pib3.backends.base.RobotBackend.play_file) | Play audio from WAV file |
+| [`speak()`](backends/base.md#pib3.backends.base.RobotBackend.speak) | Text-to-speech synthesis |
 
 ### Core Types
 

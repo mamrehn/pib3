@@ -32,7 +32,7 @@ the robot. A Solid is only recognized if it sets `recognitionColors`, and its
 `model` field becomes the detection label:
 
     Solid {
-      translation 0.6 0 1.0          # ~60 cm in front, roughly head height
+      translation 0 -0.6 1.0         # 60 cm in front of pib, at the height of its head
       children [ Shape {
         appearance PBRAppearance { baseColor 1 0 0 roughness 1 metalness 0 }
         geometry Sphere { radius 0.06 }
@@ -224,9 +224,11 @@ def main():
             f"mean pixel difference between head-left and head-right: {diff:.2f}\n"
             f"images: {f_centre}, {f_left}, {f_right}\n" +
             ("" if diff > 1.0 else
-             "The image does NOT change when the head turns. The Camera node is\n"
-             "not a child of the head — it must sit inside urdf_camera_link.\n"
-             "Without this there is no closed loop and servoing cannot work."),
+             "The image does NOT change when the head turns. Either there is\n"
+             "nothing to see (an empty world: put the ball of this file's\n"
+             "docstring in front of pib), or the Camera node is not a child of\n"
+             "the head — it must sit inside urdf_camera_link. Without that there\n"
+             "is no closed loop and servoing cannot work."),
             fatal=True,
         )
 
@@ -348,7 +350,7 @@ def main():
             record("8. ultralytics path (optional)", True,
                    "ultralytics not installed — skipped.")
         else:
-            if sim.ai.set_model(AIModel.YOLO26N):
+            if sim.ai.set_model(AIModel.YOLO26S):
                 settle(sim, 5)
                 yolo_dets = sim.ai.get_detections(latest_only=True)
                 record("8. ultralytics runs on simulated frames", True,
@@ -359,7 +361,7 @@ def main():
                           "Use 'recognition' for teaching, or texture the objects."))
             else:
                 record("8. ultralytics model load", False,
-                       "set_model(AIModel.YOLO26N) failed — weights not available offline?")
+                       "set_model(AIModel.YOLO26S) failed — weights not available offline?")
 
     return summary()
 

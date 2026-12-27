@@ -1,250 +1,102 @@
 #!/usr/bin/env python3
 """
-Basic Joint Control Example
-
-This script demonstrates fundamental joint control operations:
-1. Reading joint positions
-2. Setting single joint positions
-3. Setting multiple joints simultaneously
-4. Synchronous vs asynchronous movement
-5. Saving and restoring poses
-
-Requirements:
-    pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
+Move the joints of the real robot: read, move, wait, slow down, save a pose.
 
 Usage:
     python basic_joint_control.py --host 172.26.34.149
-    python basic_joint_control.py --demo read
-    python basic_joint_control.py --demo write
-    python basic_joint_control.py --demo pose
+    python basic_joint_control.py --demo read       # moves nothing
+    python basic_joint_control.py --demo wave
 
-Note:
-    This example works with both the physical robot and Webots simulation.
-    For Webots, use the appropriate host/port for the simulation environment.
+Without --host the robot named by the environment variable PIB3_HOST is used.
+Stop everything at any time with the space bar or with the STOP window.
+
+The same calls work in Webots; there the script runs as a controller with
+``pib3.Webots()`` instead of ``Robot(...)`` (see webots_my_controller_template.py).
 """
 
 import argparse
 import json
-import time
 from pathlib import Path
 
-try:
-    from pib3 import Robot, Joint
-    HAS_PIB3 = True
-except ImportError:
-    HAS_PIB3 = False
+from pib3 import EmergencyStopError, Joint, Robot
+
+ARM = [Joint.SHOULDER_VERTICAL_LEFT, Joint.SHOULDER_HORIZONTAL_LEFT, Joint.ELBOW_LEFT]
 
 
-def demo_read_joints(robot):
-    """Demonstrate reading joint positions."""
-    print("\n=== Reading Joint Positions ===")
+def demo_read(robot):
+    """Read joints. Percent of the joint's range is the default unit."""
+    print("\n=== Read ===")
+    print(f"head: {robot.get_joint(Joint.TURN_HEAD):.1f} %"
+          f" = {robot.get_joint(Joint.TURN_HEAD, unit='deg'):.1f} deg")
 
-    # Read a single joint
-    print("\n1. Reading single joint (TURN_HEAD):")
-    head_pos = robot.get_joint(Joint.TURN_HEAD)
-    if head_pos is not None:
-        print(f"   Head position: {head_pos:.1f}%")
-    else:
-        print("   Could not read head position (timeout)")
-
-    # Read in radians
-    print("\n2. Reading same joint in radians:")
-    head_rad = robot.get_joint(Joint.TURN_HEAD, unit="rad")
-    if head_rad is not None:
-        print(f"   Head position: {head_rad:.3f} rad")
-
-    # Read multiple specific joints
-    print("\n3. Reading multiple joints:")
-    arm_joints = [Joint.SHOULDER_VERTICAL_LEFT, Joint.SHOULDER_HORIZONTAL_LEFT, Joint.ELBOW_LEFT]
-    positions = robot.get_joints(arm_joints)
-    for name, pos in positions.items():
-        print(f"   {name}: {pos:.1f}%")
-
-    # Read all joints
-    print("\n4. Reading ALL joints:")
-    all_joints = robot.get_joints()
-    print(f"   Found {len(all_joints)} joints:")
-    for name, pos in sorted(all_joints.items()):
-        print(f"   {name}: {pos:.1f}%")
+    for name, percent in robot.get_joints(ARM).items():
+        print(f"  {name:28s} {percent:5.1f} %")
+    print(f"all joints: {len(robot.get_joints())}")
 
 
-def demo_write_joints(robot):
-    """Demonstrate setting joint positions."""
-    print("\n=== Setting Joint Positions ===")
+def demo_move(robot):
+    """Move one joint, several joints, with and without waiting."""
+    print("\n=== Move ===")
 
-    # Set a single joint (async - returns immediately)
-    print("\n1. Moving head left (async):")
-    robot.set_joint(Joint.TURN_HEAD, 70.0, async_=True)
-    print("   Command sent! (not waiting for completion)")
-    time.sleep(1.0)
+    # Blocking is the default: the call returns when the joint is there.
+    # A larger value turns the head to pib's right, a smaller one to its left.
+    print("head to the right ...")
+    if not robot.set_joint(Joint.TURN_HEAD, 70):
+        print("  it did not get there in time")
+    print("head to the left, slowly ...")
+    robot.set_joint(Joint.TURN_HEAD, 30, speed=30)          # 30 degrees per second
 
-    # Set a single joint (sync - waits for completion)
-    print("\n2. Moving head right (sync - waiting for completion):")
-    success = robot.set_joint(Joint.TURN_HEAD, 30.0, async_=False, timeout=3.0)
-    if success:
-        print("   Joint reached target position!")
-    else:
-        print("   Timeout waiting for joint to reach position")
+    # async_=True only sends the command. The program goes on at once, for
+    # example to look for the next object in the camera image.
+    print("head back to the middle, without waiting ...")
+    robot.set_joint(Joint.TURN_HEAD, 50, async_=True)
+    robot.sleep(1.0)          # like time.sleep(), but an emergency stop ends it
 
-    # Center head
-    print("\n3. Centering head:")
-    robot.set_joint(Joint.TURN_HEAD, 50.0, async_=False, timeout=2.0)
-    print("   Head centered")
-
-    # Set multiple joints at once
-    print("\n4. Moving multiple joints simultaneously:")
-    robot.set_joints({
-        Joint.SHOULDER_VERTICAL_LEFT: 40.0,
-        Joint.ELBOW_LEFT: 60.0,
-    }, async_=True)
-    print("   Commands sent for shoulder and elbow")
-    time.sleep(1.5)
-
-    # Return to neutral
-    print("\n5. Returning joints to neutral (50%):")
-    robot.set_joints({
-        Joint.SHOULDER_VERTICAL_LEFT: 50.0,
-        Joint.ELBOW_LEFT: 50.0,
-    }, async_=False, timeout=3.0)
-    print("   Done!")
+    print("elbow and wrist together ...")
+    robot.set_joints({Joint.ELBOW_LEFT: 60, Joint.WRIST_LEFT: 60})
+    robot.set_joints({Joint.ELBOW_LEFT: 50, Joint.WRIST_LEFT: 50})
 
 
-def demo_pose_management(robot):
-    """Demonstrate saving and restoring poses."""
-    print("\n=== Pose Management ===")
+def demo_pose(robot):
+    """Save a pose to a file and come back to it."""
+    print("\n=== Save and restore a pose ===")
+    file = Path("saved_pose.json")
+    file.write_text(json.dumps(robot.get_joints([Joint.TURN_HEAD, Joint.ELBOW_LEFT]), indent=2),
+                    encoding="utf-8")
 
-    pose_file = Path("saved_pose.json")
-
-    # Save current pose
-    print("\n1. Saving current pose to file:")
-    current_pose = robot.get_joints()
-    with open(pose_file, "w") as f:
-        json.dump(current_pose, f, indent=2)
-    print(f"   Saved {len(current_pose)} joint positions to {pose_file}")
-
-    # Move to a different pose
-    print("\n2. Moving to a test pose:")
-    robot.set_joints({
-        Joint.TURN_HEAD: 70.0,
-        Joint.SHOULDER_VERTICAL_LEFT: 30.0,
-        Joint.ELBOW_LEFT: 70.0,
-    }, async_=False, timeout=3.0)
-    print("   Moved to test pose")
-    time.sleep(1.0)
-
-    # Restore saved pose
-    print("\n3. Restoring saved pose from file:")
-    with open(pose_file) as f:
-        saved_pose = json.load(f)
-
-    # Only restore the joints we moved (file uses string keys)
-    joints_to_restore = {
-        k: v for k, v in saved_pose.items()
-        if k in [Joint.TURN_HEAD.value, Joint.SHOULDER_VERTICAL_LEFT.value, Joint.ELBOW_LEFT.value]
-    }
-    robot.set_joints(joints_to_restore, async_=False, timeout=3.0)
-    print("   Pose restored!")
-
-    # Clean up
-    pose_file.unlink(missing_ok=True)
-    print(f"\n   Cleaned up {pose_file}")
+    robot.set_joints({Joint.TURN_HEAD: 65, Joint.ELBOW_LEFT: 65})
+    print("moved away; now back to the pose in", file)
+    robot.set_joints(json.loads(file.read_text(encoding="utf-8")))
+    file.unlink()
 
 
 def demo_wave(robot):
-    """Fun demo: make the robot wave."""
-    print("\n=== Wave Demo ===")
-    print("Making the robot wave!")
+    """Wave with the left forearm."""
+    print("\n=== Wave ===")
+    for percent in (70, 40, 70, 40, 50):
+        robot.set_joint(Joint.ELBOW_LEFT, percent, speed=90)
 
-    # Raise arm
-    print("   Raising arm...")
-    robot.set_joints({
-        Joint.SHOULDER_VERTICAL_LEFT: 20.0,
-        Joint.SHOULDER_HORIZONTAL_LEFT: 30.0,
-        Joint.ELBOW_LEFT: 30.0,
-    }, async_=False, timeout=2.0)
 
-    # Wave motion
-    print("   Waving...")
-    for i in range(3):
-        robot.set_joint(Joint.ELBOW_LEFT, 20.0, async_=False, timeout=1.0)
-        robot.set_joint(Joint.ELBOW_LEFT, 40.0, async_=False, timeout=1.0)
-
-    # Return to neutral
-    print("   Returning to neutral...")
-    robot.set_joints({
-        Joint.SHOULDER_VERTICAL_LEFT: 50.0,
-        Joint.SHOULDER_HORIZONTAL_LEFT: 50.0,
-        Joint.ELBOW_LEFT: 50.0,
-    }, async_=False, timeout=2.0)
-
-    print("   Done waving!")
+DEMOS = {"read": demo_read, "move": demo_move, "pose": demo_pose, "wave": demo_wave}
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Basic Joint Control Example",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python basic_joint_control.py --host 172.26.34.149
-  python basic_joint_control.py --demo read
-  python basic_joint_control.py --demo write
-  python basic_joint_control.py --demo pose
-  python basic_joint_control.py --demo wave
-        """
-    )
-    parser.add_argument(
-        "--host",
-        default="172.26.34.149",
-        help="Robot IP address (default: 172.26.34.149)"
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=9090,
-        help="Rosbridge port (default: 9090)"
-    )
-    parser.add_argument(
-        "--demo",
-        choices=["read", "write", "pose", "wave", "all"],
-        default="all",
-        help="Which demo to run (default: all)"
-    )
+    parser = argparse.ArgumentParser(description="Move the joints of the real robot.")
+    parser.add_argument("--host", help="address of the robot (default: PIB3_HOST)")
+    parser.add_argument("--port", type=int, default=9090, help="rosbridge port")
+    parser.add_argument("--demo", choices=[*DEMOS, "all"], default="all")
     args = parser.parse_args()
-
-    if not HAS_PIB3:
-        print("Error: pib3 not installed.")
-        print("Install with: pip install 'pib3 @ git+https://github.com/mamrehn/pib3.git'")
-        return
-
-    print(f"Connecting to robot at {args.host}:{args.port}...")
 
     try:
         with Robot(host=args.host, port=args.port) as robot:
-            print(f"Connected: {robot.is_connected}")
-
-            if args.demo in ("read", "all"):
-                demo_read_joints(robot)
-
-            if args.demo in ("write", "all"):
-                demo_write_joints(robot)
-
-            if args.demo in ("pose", "all"):
-                demo_pose_management(robot)
-
-            if args.demo in ("wave", "all"):
-                demo_wave(robot)
-
-            print("\n=== All demos complete ===")
-
-    except ConnectionError as e:
-        print(f"Connection failed: {e}")
-        print("\nTroubleshooting:")
-        print("1. Check robot is powered on and connected to network")
-        print("2. Verify rosbridge_server is running on the robot")
-        print(f"3. Confirm IP address is correct: {args.host}")
-    except KeyboardInterrupt:
-        print("\nInterrupted by user")
+            print(f"Connected to {robot.host}.")
+            for name, demo in DEMOS.items():
+                if args.demo in (name, "all"):
+                    demo(robot)
+    except ConnectionError as exc:
+        print(exc)
+    except EmergencyStopError as exc:
+        print(f"\nStopped: {exc}")
 
 
 if __name__ == "__main__":

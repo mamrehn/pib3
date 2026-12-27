@@ -1,55 +1,84 @@
 # Webots Simulator Backend
 
-Run trajectories in the Webots robotics simulator.
+`pib3.Webots` controls a simulated pib in [Webots](https://cyberbotics.com). The
+program is the *controller* of the robot, so Webots starts it.
 
-## Overview
+```python
+import pib3
+from pib3 import Joint
 
-`WebotsBackend` integrates with the Webots simulator, allowing you to test trajectories in a physics-based simulation environment.
+with pib3.Webots() as sim:
+    sim.go_home()
+    sim.set_joint(Joint.TURN_HEAD, 80.0)
 
-## WebotsBackend Class
+    for frame in sim.camera.frames():               # lets the simulation run
+        for thing in sim.ai.get_detections(latest_only=True):
+            print(thing.label, thing.bbox.center)
+```
+
+Moving and reading joints, trajectories, the emergency stop and sound work in the
+simulation and on the robot alike; they are described on the page
+[Base Backend](base.md). This page has what is special about the simulation.
+
+---
+
+## Creating the simulated robot
 
 ::: pib3.backends.webots.WebotsBackend
     options:
-      show_root_heading: true
+      heading_level: 3
       show_source: false
       members: false
 
----
+::: pib3.backends.webots.WebotsBackend.connect
+    options:
+      heading_level: 3
+      show_source: false
 
-## Quick Start
-
-```python
-# In your Webots controller file:
-from pib3.backends import WebotsBackend
-
-with WebotsBackend() as backend:
-    backend.run_trajectory("trajectory.json")
-```
-
-!!! warning "Webots Environment Required"
-    This backend must be instantiated from within a Webots controller script. It cannot be used standalone.
+!!! note "Worlds saved with moved joints"
+    Webots saves the joint angles with a world. If you save after the robot has
+    moved, the next run starts in that pose. `connect()` then says so and brings
+    every joint back to zero first. Better: reload the world before you save it.
 
 ---
 
-## Constructor
+## Simulated time
 
-```python
-WebotsBackend(
-    step_ms: int = 50,
-    realistic_motion: bool = True,
-    estop_keys=True,
-    stop_button=True,
-)
-```
+Time only passes when the program lets the simulation go on. These do:
 
-**Parameters:**
+- `sim.step()`: one time step (the world's `basicTimeStep`)
+- `sim.sleep(seconds)`: several steps
+- `sim.camera.frames()`: up to the next image
+- movements, trajectories and `speak()`: until they are done
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `step_ms` | `int` | `50` | Unused; kept so old code keeps running. Use `run_trajectory(rate_hz=...)`. |
-| `realistic_motion` | `bool` | `True` | Move like the real robot: at most 150 deg/s, speeding up and braking with 150 deg/s², stopping at the target without overshooting (the servo bricklet's trapezoid), and `speed=` is honoured. A blocking command returns once the joint has arrived. `False` restores the proto's instant motors (20 rad/s ≈ 1150 deg/s, no ramp). |
-| `estop_keys` | `bool`, `str` or list | `True` | Emergency stop for practice: **Space** while the 3D view has focus (Webots does not pass Esc to controllers). Armed by the first motion command; typing in the editor never triggers it. `False` if your controller reads the keyboard itself. |
-| `stop_button` | `bool` | `True` | STOP window while the stop is armed, as on the robot ("Klick · Leertaste im 3D-Fenster"). |
+Everything pib3 waits for counts in **simulated** seconds. `time.sleep()` does
+not: it stops the program *and* the simulation.
+
+::: pib3.backends.webots.WebotsBackend.step
+    options:
+      heading_level: 3
+      show_source: false
+
+::: pib3.backends.webots.WebotsBackend.sleep
+    options:
+      heading_level: 3
+      show_source: false
+
+!!! warning "A loop that only looks must step"
+    The camera renders a new image only when time moves on. Without `step()`,
+    `sleep()` or `frames()` a loop gets the same image forever. pib3 notices
+    this and says what is missing.
+
+---
+
+## Motion like the real robot
+
+The proto's own motors turn at 1150 deg/s and start and stop at once. A program
+tuned with them runs eight times too fast for the real robot. By default pib3
+therefore moves the simulated joints like the servos of the real one: at most
+150 deg/s, speeding up and braking with 150 deg/s², stopping at the target
+without overshooting. `Webots(realistic_motion=False)` gives the instant motors
+back.
 
 !!! warning "Control loops tuned with instant motors do not transfer"
     With instant motors a loop that adds `K * error` to the target **every
@@ -68,7 +97,7 @@ WebotsBackend(
     textbook limit 2 / gain of the camera predicts; it behaves the same way
     on the robot.
 
-!!! note "Why the ramp runs in pib3, not in Webots"
+??? note "Why the ramp runs in pib3, not in Webots"
     Webots' `Motor.setAcceleration` limits speeding up and braking alike,
     but its position controller does not start braking in time: up to
     pib3 0.3.0 a head move from 0 % to 40 % arrived at full speed, swung to
@@ -77,349 +106,157 @@ WebotsBackend(
     time, measured against the joint's own sensor, and Webots only follows
     it. A target that moves closer than the joint can stop (a control loop)
     is passed and approached again, never braking harder than 150 deg/s².
-    Timeouts count **simulated** seconds, so a laptop that simulates slower
-    than real time does not give up early.
 
-**Example:**
+### Reading a joint
 
-```python
-from pib3.backends import WebotsBackend
+`get_joint()` lets the simulation run until the joint rests, which is what a
+program wants to know after a movement. `timeout=0` reads the sensor at once, as
+on the real robot; use it in control loops.
 
-backend = WebotsBackend()                         # moves like the real robot
-backend = WebotsBackend(realistic_motion=False)   # old instant motors
-```
+### Range of the joints
 
----
-
-## Connection
-
-### connect()
-
-Initialize Webots robot and motor devices.
-
-```python
-def connect(self) -> None
-```
-
-**Raises:**
-
-- `ImportError`: If not running from within a Webots controller
-
-**Example:**
-
-```python
-from pib3.backends import WebotsBackend
-
-backend = WebotsBackend()
-backend.connect()  # Initializes robot and motors
-# ... use backend ...
-backend.disconnect()
-```
-
-### Using Context Manager
-
-The recommended way to use the Webots backend:
-
-```python
-from pib3 import Joint
-from pib3.backends import WebotsBackend
-
-with WebotsBackend() as backend:
-    # Robot automatically initialized
-    backend.set_joint(Joint.ELBOW_LEFT, 50.0)
-# Cleanup handled automatically
-```
-
----
-
-## Joint Control
-
-The Webots backend inherits all methods from [`RobotBackend`](base.md). Key methods:
-
-### set_joint()
-
-Set a single joint position. Inherits from [`RobotBackend`](base.md#set_joint) — see the base class for the full parameter list (including `speed` and the `"deg"` unit).
-
-```python
-def set_joint(
-    self,
-    motor_name: Union[str, Joint],
-    position: float,
-    unit: Literal["percent", "rad", "deg"] = "percent",
-    async_: bool = False,
-    timeout: float = 2.0,
-    tolerance: Optional[float] = None,
-    speed: Optional[float] = None,
-) -> bool
-```
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `motor_name` | `str` or `Joint` | *required* | Motor name or `Joint` enum (e.g., `Joint.ELBOW_LEFT`). |
-| `position` | `float` | *required* | Target position (0-100 for percent, radians for rad, degrees for deg). |
-| `unit` | `"percent"`, `"rad"`, `"deg"` | `"percent"` | Position unit. |
-| `async_` | `bool` | `False` | If `True`, return immediately. If `False` (default), step simulation until motor reaches target. |
-| `timeout` | `float` | `2.0` | Max wait time (only used when `async_=False`). |
-| `tolerance` | `float` or `None` | `None` | Acceptable error (2.0%, 3.0°, or 0.05 rad default). |
-| `speed` | `float` or `None` | `None` | Movement speed in deg/s. |
-
-**Returns:** `bool` - `True` if successful.
-
-**Example:**
-
-```python
-from pib3 import Joint
-
-with WebotsBackend() as robot:
-    # Set individual joints
-    robot.set_joint(Joint.ELBOW_LEFT, 50.0)  # 50%
-
-    # Using radians
-    robot.set_joint(Joint.ELBOW_LEFT, 1.25, unit="rad")
-```
-
-### set_joints()
-
-Set multiple joint positions simultaneously. Takes a plain dict — for hand-pose presets use [`set_joints_pose()`](base.md#set_joints_pose); for a sequence of waypoints use [`set_joints_sequence()`](base.md#set_joints_sequence).
-
-```python
-def set_joints(
-    self,
-    positions: Dict[Union[str, Joint], float],
-    unit: Literal["percent", "rad", "deg"] = "percent",
-    async_: bool = False,
-    timeout: float = 2.0,
-    tolerance: Optional[float] = None,
-    speed: Optional[float] = None,
-) -> bool
-```
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `positions` | `Dict[str\|Joint, float]` | *required* | Target positions. Passing a `HandPose` or a plain sequence raises `TypeError`. |
-| `unit` | `"percent"`, `"rad"`, `"deg"` | `"percent"` | Position unit. |
-| `async_` | `bool` | `False` | If `True`, return immediately. If `False` (default), step simulation until motors reach targets. |
-| `timeout` | `float` | `2.0` | Max wait time (only used when `async_=False`). |
-| `tolerance` | `float` or `None` | `None` | Acceptable error. |
-| `speed` | `float` or `None` | `None` | Movement speed in deg/s. |
-
-**Example:**
-
-```python
-from pib3 import Joint
-
-with WebotsBackend() as robot:
-    robot.set_joints({
-        Joint.SHOULDER_VERTICAL_LEFT: 30.0,
-        Joint.SHOULDER_HORIZONTAL_LEFT: 40.0,
-        Joint.ELBOW_LEFT: 60.0,
-    })
-```
-
-### get_joint()
-
-Read a single joint position. By default it steps the simulation until the reading is stable (same value twice). `timeout=0` reads the sensor at once without stepping, the way the real robot answers; use that inside control loops.
-
-```python
-def get_joint(
-    self,
-    motor_name: Union[str, Joint],
-    unit: Literal["percent", "rad", "deg"] = "percent",
-    timeout: Optional[float] = None,
-) -> Optional[float]
-```
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `motor_name` | `str` or `Joint` | *required* | Motor name or `Joint` enum to query. |
-| `unit` | `"percent"`, `"rad"`, `"deg"` | `"percent"` | Return unit. |
-| `timeout` | `float` or `None` | `5.0` | Max time to wait for motor reading to stabilize (seconds); `0` = instant read without stepping. |
-
-**Returns:** `float` or `None` - Current position, or `None` if unavailable or motor still moving.
-
-**Example:**
-
-```python
-from pib3 import Joint
-
-with WebotsBackend() as robot:
-    # Uses default 5s timeout for stabilization
-    pos = robot.get_joint(Joint.ELBOW_LEFT)
-    print(f"Elbow at {pos:.1f}%")
-
-    # Shorter timeout
-    pos = robot.get_joint(Joint.ELBOW_LEFT, timeout=1.0)
-```
-
-### get_joints()
-
-Read multiple joint positions. Waits for each motor reading to stabilize before returning.
-
-```python
-def get_joints(
-    self,
-    motor_names: Optional[List[Union[str, Joint]]] = None,
-    unit: Literal["percent", "rad", "deg"] = "percent",
-    timeout: Optional[float] = None,
-) -> Dict[str, float]
-```
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `motor_names` | `List[str\|Joint]` or `None` | `None` | Motors to query. `None` returns all. |
-| `unit` | `"percent"`, `"rad"`, `"deg"` | `"percent"` | Return unit. |
-| `timeout` | `float` or `None` | `5.0` | Max time to wait for each motor reading to stabilize (seconds). |
-
-**Returns:** `Dict[str, float]` - Motor names mapped to positions.
+A joint turns as far as both the calibration (`joint_limits_webots.yaml`) and
+the simulated motor allow. The wrists of the simulated robot turn only ±30°,
+those of the real one ±90°; pib3 says so the first time a target is cut.
 
 ---
 
 ## Simulated Perception
 
-The pib proto carries a `Camera` mounted on `urdf_camera_link`, a child of the head. Its view therefore follows `turn_head_motor` and `tilt_forward_motor` — which is what makes visual servoing in simulation a genuinely **closed** loop, rather than a controller driving against a picture that never changes.
+The proto carries a camera in the head. Its view follows `turn_head_motor` and
+`tilt_forward_motor`, so a program that turns the head towards something sees
+the result of its own movement.
 
-`WebotsBackend` exposes the same `camera` and `ai` contract as `RealRobotBackend`, so perception code ports between the two unchanged.
-
-### step()
-
-```python
-def step(self, duration_ms: Optional[int] = None) -> bool
-```
-
-Advance the simulation by one time step. Returns `False` when Webots asks the controller to terminate, so it reads naturally as a loop condition.
-
-!!! warning "Perception loops must step"
-    Motion calls step the simulator themselves, but a loop that only *reads* does not. The camera renders a new image only when simulated time moves forward — without `step()` you get the same frame forever and the loop spins on stale data.
+`sim.camera` and `sim.ai` have the methods of
+[`robot.camera` and `robot.ai`](../ai-camera-subsystems.md). Programs that look
+work in both worlds.
 
 ### camera
 
 ```python
-frame = sim.camera.get_frame()      # CameraFrame, or None before first render
-img   = frame.to_numpy()            # HxWx3 BGR, ready for OpenCV
+frame = sim.camera.get_frame()      # None before the first rendered image
+image = frame.to_numpy()            # height x width x 3, BGR, for OpenCV
+
+frame = sim.camera.get_frame(new=True)      # lets time pass until there is one
 ```
 
-Webots delivers BGRA, so the backend drops alpha and hands back BGR with no encode/decode round-trip — `CameraFrame.from_numpy()` carries the array directly and `jpeg_bytes` stays empty. Call `frame.to_jpeg()` if you need encoded bytes.
-
-There is no buffer: Webots renders synchronously, so `get_frame()` always describes the current step. `timeout` is accepted for API compatibility and ignored, and `configure()` is a no-op — resolution and field of view belong to the `Camera` node in the proto.
+Webots delivers raw pixels, so nothing is encoded or decoded: `jpeg_bytes` stays
+empty, and `frame.to_jpeg()` makes a JPEG if you need one. `configure()` does
+nothing; size and opening angle belong to the `Camera` node in the proto.
 
 ### ai
 
-Webots gives only RGB pixels, so `sim.ai` runs equivalent (or newer) models on the host and emits **the same `DetectionArray` messages** the robot publishes on `detections/<model>`. Those messages go through the same `AIDetectionReceiver` and parser as real ones, so the typed results are identical — `Detection`, `HandLandmarks`, `PoseKeypoints`, buffering, `fps`, `latest_only`. `sim.ai` also has the robot's methods: `set_model`, `start_model`, `stop_model`, `models`, `available_models()` and the `model=` argument of the getters. Several models can run together; each infers on every rendered frame.
+`sim.ai` answers with the same objects as the robot, from one of these sources:
 
-The topologies match by construction, which is what makes this a substitution rather than an approximation:
-
-| pib3 type | Convention | Simulated with |
+| `sim.ai.set_model(...)` | Runs on your computer | Results |
 |---|---|---|
-| `PoseKeypoints` | 17 COCO keypoints, named | ultralytics `*-pose` |
-| `HandLandmarks` | 21 MediaPipe hand landmarks, named | `mediapipe` Hands |
-| `Detection` | box + class name | ultralytics detect / seg |
+| `"recognition"` (default) | nothing: Webots knows what is in view | `Detection` with exact boxes, confidence 1.0 |
+| `AIModel.YOLO26S`, `YOLO26N`, `YOLO26M` | the same YOLO26 network, with ultralytics | `Detection` |
+| `AIModel.POSE_YOLO`, `POSE_YOLO26N`, `POSE_YOLO26M` | the pose version of it | `PoseKeypoints`, 17 COCO points |
+| `AIModel.HAND` | MediaPipe's hand landmarker | `HandLandmarks`, 21 points |
+| `"segmentation"` | `yolo26n-seg` (the robot has none) | `Detection` with `mask_rle` |
 
-Install the optional backends with `pip install "pib3[sim] @ git+https://github.com/mamrehn/pib3.git"`.
+All but `"recognition"` need two more packages:
+
+```bash
+pip install "pib3[sim] @ git+https://github.com/mamrehn/pib3.git"
+```
 
 ```python
 from pib3 import AIModel
 
-sim.ai.set_model(AIModel.POSE_YOLO)            # -> yolo26n-pose.pt
-for p in sim.ai.get_poses(latest_only=True):
-    print(p.left_shoulder, p.nose)             # same code as on the robot
+sim.ai.set_model(AIModel.POSE_YOLO)
+for person in sim.ai.get_poses(latest_only=True):
+    print(person.nose, person.left_shoulder)       # same code as on the robot
 
-sim.ai.set_model(AIModel.HAND)                 # -> MediaPipe Hands
-for h in sim.ai.get_hand_landmarks(latest_only=True):
-    print(h.handedness, h.finger_angles.index)
-
-sim.ai.set_model("segmentation")               # -> yolo26n-seg.pt, with det.mask_rle (simulation only)
+sim.ai.set_model(AIModel.HAND)
+for hand in sim.ai.get_hand_landmarks(latest_only=True):
+    print(hand.handedness, hand.finger_angles.index)
 ```
 
-Models are mapped onto available weights by `SIM_MODEL_ALIASES` — where the OAK-D blob has no host equivalent, the closest current model is substituted: `AIModel.YOLO26N` → `yolo26n.pt`, `AIModel.POSE_YOLO` → `yolo26n-pose.pt`, `"segmentation"` → `yolo26n-seg.pt`, on YOLO26's end-to-end head without NMS. Retired names such as `yolov6n` or `yolo11n` are remapped with a `DeprecationWarning`, as on the robot; a weights file name (`"yolo26s.pt"`) is loaded as given. The robot's face, emotion, head pose and QR models have no simulated equivalent and raise a clear error. A switch that fails (a missing package, an unknown model) leaves the running models as they were; on the robot a failed start can drop the camera to colour only, so do not rely on either.
+- The networks are downloaded with the first use and kept (YOLO26s 20 MB, hands
+  8 MB). For a computer without internet put the files into a folder and name it
+  in the environment variable `PIB3_WEIGHTS_DIR`.
+- Any other weights file (`"yolo26s.pt"`) can be named directly.
+- Each network runs once per rendered image, however often its results are read.
+- The robot's face, emotion, head pose and QR models have no counterpart in the
+  simulation and raise an error that says so.
 
-`"recognition"` (the default) is the fourth source and needs no model at all: Webots ground truth via the `Recognition` node — exact boxes, `confidence` always `1.0`. Ideal for teaching downstream logic (debouncing, state machines, control) without perception noise in the way. Objects in the **world** must opt in:
+**What `"recognition"` sees.** An object is reported if its Solid has
+`recognitionColors`; its `model` field becomes `det.label`. That makes it the
+right source for practising what comes *after* the detection, such as a state
+machine or a control loop.
 
-- set `recognitionColors` on a Solid, otherwise it is never reported;
-- the Solid's `model` field becomes `det.label`.
-
-Inference runs at most once per rendered frame, so polling several getters within one `step()` costs one inference.
-
-!!! warning "`set_model()` reports nothing until the next step"
-    Enabling a Webots sensor never yields data in the same step, and
-    `recognitionEnable()` is no exception. A `get_detections()` placed straight
-    after `set_model()` therefore returns an empty list — and since results are
-    cached per frame, that emptiness holds for the current frame too. Inside a
-    `while sim.step():` loop this resolves itself; in a straight-line script,
-    step first:
+!!! warning "No result in the step in which a model was started"
+    Webots enables a sensor with the next step. Inside a `while sim.step():`
+    loop that solves itself; otherwise step first:
 
     ```python
     sim.ai.set_model("recognition")
-    sim.step()                       # <- without this the first read is empty
-    detections = sim.ai.get_detections()
+    sim.step()                       # without this the first answer is empty
+    print(sim.ai.get_detections())
     ```
 
-!!! note "What synthetic imagery does and does not support"
-    A COCO-trained detector sees very little in an untextured Webots world — that is the world, not a bug. Likewise, pose and hand models need something human-shaped in the scene to find; they are most useful for **developing and debugging the pipeline** without hardware, not for judging perception quality. Two things that help: texture your objects, or project a real photo/video onto a plane in front of the camera.
+!!! note "What a rendered image is good for"
+    A network trained with photos finds little in a world of plain shapes. That
+    is the world, not a bug. Give objects a texture, or put a photo onto a plane
+    in front of the camera. Classic image processing (colours, outlines) works
+    even better than in reality.
 
-    Conversely, classical CV (HSV masks, contours) works *better* in simulation than in reality, because a saturated primary-colour object is a perfect blob.
+!!! note "Speed"
+    `sim.ai.avg_latency_ms` is the time *your computer* needs. It is usually
+    longer than on the robot's camera, which has a chip made for this.
 
-!!! note "Latency is honest, and that is the point"
-    `avg_latency_ms` reports real host-hardware timing, which is usually **slower** than the OAK-D's dedicated accelerator. Showing that gap is the whole argument for edge AI — do not read it as a defect of the simulation.
+::: pib3.backends.webots_camera.WebotsCameraSubsystem.show_on_display
+    options:
+      heading_level: 3
+      show_source: false
 
-### Seeing where the camera points
-
-Webots can draw the camera's view volume directly in the 3D scene:
-**View → Optional Rendering → Show Camera Frustums**. The pyramid shows the
-camera's origin, direction and opening angle, and it tracks the head as it
-turns — which makes "the camera is mounted on the head" self-evident, and is
-the quickest way to sanity-check orientation without saving a single PNG.
-
-The frustum only appears once the camera has been **enabled**, i.e. after your
-controller's first `get_frame()`. A `void` controller shows nothing.
-
-The setting is stored per world in `worlds/.<world>.wbproj` under
-`globalOptionalRendering:` (token `CameraFrustums`), written when Webots exits
-— so it can be shipped switched on. `JointAxes` from the same menu is worth
-enabling alongside it when explaining kinematics.
+::: pib3.backends.webots_camera.WebotsCameraSubsystem.draw_detections
+    options:
+      heading_level: 3
+      show_source: false
 
 ### Seeing the live camera panel
 
-`sim.camera.show_on_display()` fills the `camera_display` Display, but Webots
-hides display overlays by default, so a correctly attached panel is invisible
-until you switch the group on:
+`sim.camera.show_on_display()` fills the panel, but Webots hides such panels by
+default:
 
 | | |
 |---|---|
-| Shortcut | **`Shift+F12`** — toggles *Hide All Display Overlays* |
-| Menu | **`Overlays`** (a top-level menu, *not* under `View`) → `'pib' Overlays` → `Display Devices` |
+| Shortcut | **`Shift+F12`** switches *Hide All Display Overlays* |
+| Menu | **`Overlays`** (a menu of its own, *not* under `View`) → `'pib' Overlays` → `Display Devices` |
 
-Camera overlays and display overlays are **independent groups** with separate
-toggles (`Shift+F10` and `Shift+F12`). Turning one on does nothing for the
-other — which is the usual reason "the camera works but I see no panel".
+Cameras and displays have **separate** switches (`Shift+F10` and `Shift+F12`).
+Turning one on does nothing for the other, which is the usual reason for "the
+camera works but I see no panel".
 
-Webots records the panel in `worlds/.<world>.wbproj` as
+Webots remembers the panel in `worlds/.<world>.wbproj` as
 `renderingDevicePerspectives: <robot>:camera_display;…`. If that line exists,
-the device was found and attached, and any remaining problem is purely the
-visibility toggle above.
+the panel was found, and only the switch above is missing.
 
-**Two panels on top of each other.** The Camera's own overlay (the raw image
-with Webots' recognition) and the Display overlay both open at the top left
-of the 3D view, so one hides the other and they seem to disagree. Since the
-Display already mirrors the camera and carries your boxes, switch the Camera
-overlay off: `Overlays → 'pib' Overlays → Camera Devices → Show 'camera'
-Overlay`. Webots saves that on exit as `<robot>:camera;0;…` (the second field
-goes from `1` to `0`), so it can be shipped in the `.wbproj`.
+**Two panels on top of each other.** The camera's own picture and the display
+both open at the top left, so one hides the other. The display shows the camera
+picture *and* your boxes, so switch the other one off: `Overlays → 'pib'
+Overlays → Camera Devices → Show 'camera' Overlay`. Webots saves that on exit as
+`<robot>:camera;0;…` (the second field goes from `1` to `0`), so it can be
+shipped in the `.wbproj`.
 
-Call `draw_detections()` every step, also with an empty list: the attached
-camera only refreshes the background, and it is `draw_detections()` that
-wipes last step's boxes.
+### Seeing where the camera points
+
+**View → Optional Rendering → Show Camera Frustums** draws what the camera sees
+as a pyramid into the 3D scene. It turns with the head. It only appears once the
+camera has been used, that is after the first `get_frame()`.
+
+The setting is stored per world in `worlds/.<world>.wbproj` under
+`globalOptionalRendering:` (token `CameraFrustums`) when Webots exits, so it can
+be shipped switched on. `JointAxes` from the same menu shows the joints' axes.
 
 ### Fixing the camera orientation
 
-Webots cameras look along their own **+x** axis (+y left, +z up). The proto aims that axis out of the robot's face, but the composed frame of `urdf_camera_link` makes this easy to get wrong. If your first frame shows the inside of the head, the ceiling, or the floor, change **one line** — the `rotation` of the `Camera` node in `pib3/resources/pib.proto`:
+Webots cameras look along their own **+x** axis (+y left, +z up). If the first
+image of a robot of your own shows the inside of the head, the ceiling or the
+floor, change one line: the `rotation` of the `Camera` node in `pib.proto`.
 
 ```
 Camera {
@@ -430,75 +267,93 @@ Camera {
 }
 ```
 
-Quickest way to check: run a controller that saves one frame, and confirm the view turns *with* the head.
+To check, save an image before and after the head turns. If both are the same,
+the camera is not on the head.
 
 ```python
 with pib3.Webots() as sim:
-    for _ in range(10):
-        sim.step()
-    frame = sim.camera.get_frame()
-    cv2.imwrite("view.png", frame.to_numpy())
+    sim.camera.get_frame(new=True).save("view.png")
     sim.set_joint(Joint.TURN_HEAD, 80.0)
-    frame = sim.camera.get_frame()
-    cv2.imwrite("view_turned.png", frame.to_numpy())
+    sim.camera.get_frame(new=True).save("view_turned.png")
 ```
-
-If the two images are identical, the camera is not on the head. If the scene looks wrong, adjust the rotation above.
 
 ---
 
-## Trajectory Execution
+## Sound
 
-### run_trajectory()
+`speak()`, `play_audio()` and `record_audio()` use the loudspeaker and the
+microphone of your computer (the `audio` extra). The simulation goes on while
+the robot speaks. `set_volume()` sets how loud *this program* is.
 
-Execute a trajectory in simulation.
+---
 
-```python
-def run_trajectory(
-    self,
-    trajectory: Union[str, Path, Trajectory],
-    rate_hz: float = 20.0,
-    progress_callback: Optional[Callable[[int, int], None]] = None,
-) -> bool
+## One robot, one program
+
+Webots allows a controller to create the robot only once. pib3 takes care of
+that: a second `pib3.Webots()` in the same program, or one after the program's
+own `controller.Robot()`, uses the same robot. `disconnect()` leaves the robot
+as it is; the simulator owns it.
+
+---
+
+## Webots Project Setup
+
+```
+my_project/
+├── worlds/
+│   └── my_world.wbt
+├── controllers/
+│   └── my_controller/
+│       ├── my_controller.py        # the folder has the same name
+│       └── runtime.ini             # which Python runs it
+└── protos/
+    ├── pib.proto
+    └── resources/                  # the robot's 3D shapes
+        └── urdf_body.stl, ...
 ```
 
-**Parameters:**
+1. The robot comes with pib3. Copy it into your project:
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `trajectory` | `str`, `Path`, or `Trajectory` | *required* | Trajectory file path or object. |
-| `rate_hz` | `float` | `20.0` | Playback rate (waypoints per second). |
-| `progress_callback` | `Callable[[int, int], None]` or `None` | `None` | Progress callback `(current, total)`. |
+    ```python
+    import shutil
+    from pathlib import Path
 
-**Returns:** `bool` - `True` if completed successfully.
+    import pib3
 
-**Example:**
+    source = Path(pib3.__file__).parent / "resources"
+    protos = Path("my_project/protos")
+    shutil.copytree(source / "stl", protos / "resources", dirs_exist_ok=True)
+    shutil.copy(source / "pib.proto", protos)
+    ```
 
-```python
-from pib3.backends import WebotsBackend
-from pib3 import Trajectory
+2. Name it in the world file and give it your controller:
 
-trajectory = Trajectory.from_json("trajectory.json")
+    ```
+    EXTERNPROTO "../protos/pib.proto"
 
-def on_progress(current, total):
-    print(f"\rProgress: {current}/{total}", end="")
+    pib {
+      controller "my_controller"
+    }
+    ```
 
-with WebotsBackend() as robot:
-    robot.run_trajectory(
-        trajectory,
-        rate_hz=20.0,
-        progress_callback=on_progress,
-    )
-    print("\nDone!")
-```
+3. Tell Webots which Python has pib3, in `runtime.ini` next to the controller:
+
+    ```ini
+    [python]
+    COMMAND = /path/to/venv/bin/python
+    ```
+
+    On Windows: `COMMAND = C:\path\to\venv\Scripts\python.exe`. A controller
+    whose first line starts with `#!` ignores this file, so leave that line out.
+
+[`examples/webots_my_controller_template.py`](https://github.com/mamrehn/pib3/blob/main/examples/webots_my_controller_template.py)
+is a controller to start from.
 
 ---
 
 ## Motor Mapping
 
-The backend maps trajectory joint names to Webots motor device names:
-
-| Trajectory Name | Webots Motor |
+| pib3 joint | Webots motor |
 |-----------------|--------------|
 | `turn_head_motor` | `head_horizontal` |
 | `tilt_forward_motor` | `head_vertical` |
@@ -509,162 +364,30 @@ The backend maps trajectory joint names to Webots motor device names:
 | `lower_arm_left_rotation` | `forearm_left` |
 | `wrist_left` | `wrist_left` |
 | `thumb_left_opposition` | `thumb_left_opposition` |
-| `thumb_left_stretch` | `thumb_left_distal` |
+| `thumb_left_stretch` | `thumb_left_proximal`, `thumb_left_distal` |
 
-Similar mappings exist for right arm and remaining fingers.
+The right arm and the other fingers follow the same pattern. The real robot
+bends both parts of a finger with one servo, so pib3 always moves both motors
+together.
 
----
-
-## Coordinate System
-
-The canonical format uses **Webots motor radians** directly. No offset is needed:
-
-```
-Webots_position = Canonical_radians  (no offset)
-```
-
-Webots motors use sensible radian ranges (e.g., -π/2 to +π/2 for the head motor).
-
----
-
-## Webots Project Setup
-
-### Directory Structure
-
-```
-my_webots_project/
-├── worlds/
-│   └── pib_world.wbt
-├── controllers/
-│   └── pib_controller/
-│       └── pib_controller.py
-└── protos/
-    └── pib.proto
-```
-
-### Controller Script Example
-
-Create a controller file `pib_controller.py`:
-
-```python
-"""PIB robot controller for Webots."""
-from pib3.backends import WebotsBackend
-
-def main():
-    with WebotsBackend() as robot:
-        # Run a pre-generated trajectory
-        robot.run_trajectory("trajectory.json")
-
-if __name__ == "__main__":
-    main()
-```
-
-### World File Configuration
-
-In your `.wbt` world file, configure the robot to use your controller:
-
-```
-Robot {
-  controller "pib_controller"
-  ...
-}
-```
-
----
-
-## Examples
-
-### Wave Animation
-
-```python
-from pib3 import Joint
-from pib3.backends import WebotsBackend
-
-with WebotsBackend() as robot:
-    # Raise arm (default async_=False waits for motor to reach position)
-    robot.set_joint(Joint.SHOULDER_VERTICAL_LEFT, 30.0)
-
-    # Wave back and forth
-    for _ in range(5):
-        robot.set_joint(Joint.WRIST_LEFT, 20.0)
-        robot.set_joint(Joint.WRIST_LEFT, 80.0)
-
-    # Return to neutral
-    robot.set_joint(Joint.WRIST_LEFT, 50.0)
-    robot.set_joint(Joint.SHOULDER_VERTICAL_LEFT, 50.0)
-```
-
-!!! tip "The default `async_=False` replaces `time.sleep()`"
-    In Webots, simulation time only advances when `robot.step()` is called internally.
-    Using `time.sleep()` wastes wall-clock time without advancing the simulation.
-    The default `async_=False` automatically steps the simulation until motors reach their targets.
-    Pass `async_=True` to override and fire-and-forget.
-
-### Complete Drawing Session
-
-```python
-from pib3.backends import WebotsBackend
-import pib3
-
-# Generate trajectory from image (outside Webots)
-trajectory = pib3.generate_trajectory("drawing.png")
-trajectory.to_json("drawing_trajectory.json")
-
-# Execute in Webots (in controller)
-with WebotsBackend() as robot:
-    robot.run_trajectory("drawing_trajectory.json", rate_hz=30.0)
-```
+Angles are those of the Webots motors: 0 rad is the zero of the proto, where the
+arms are raised in a V. More: [Coordinate Systems](../../architecture/coordinates.md).
 
 ---
 
 ## Troubleshooting
 
-!!! warning "ImportError: No module named 'controller'"
-    **Cause:** Not running from within Webots.
+::: pib3.backends.webots.WebotsBackend.diagnose
+    options:
+      heading_level: 3
+      show_source: false
 
-    **Solution:** This backend must be used in a Webots controller script. It cannot be run standalone from the command line.
-
-!!! warning "Motor Not Found"
-    **Cause:** Motor name mismatch between trajectory and Webots model.
-
-    **Solution:** Check that the motor names in your Webots proto file match the expected names in `JOINT_TO_WEBOTS_MOTOR`.
-
-!!! warning "Simulation Runs Too Fast/Slow"
-    **Cause:** Step timing mismatch.
-
-    **Solution:** Adjust the `step_ms` parameter or `rate_hz`:
-
-    ```python
-    # Slower, more accurate simulation
-    backend = WebotsBackend(step_ms=100)
-
-    # Faster simulation
-    backend = WebotsBackend(step_ms=20)
-
-    # Match rate_hz to timestep (for 50ms, use 20 Hz)
-    robot.run_trajectory(trajectory, rate_hz=20.0)
-    ```
-
-!!! warning "Robot Doesn't Move Smoothly"
-    **Cause:** Step timing too large.
-
-    **Solution:** Use smaller `step_ms` values for smoother motion:
-
-    ```python
-    backend = WebotsBackend(step_ms=20)  # Smoother
-    ```
-
-!!! warning "Motors Don't Reach Target Position"
-    **Cause:** Explicitly passing `async_=True` only steps the simulation once.
-
-    **Solution:** Drop the `async_=True` override — the default `async_=False` waits for motors to reach their targets:
-
-    ```python
-    # Wrong - returns immediately, motor barely moves
-    robot.set_joint(Joint.ELBOW_LEFT, 50.0, async_=True)
-
-    # Correct - default behavior waits for motor to reach position
-    robot.set_joint(Joint.ELBOW_LEFT, 50.0)
-    ```
-
-    This also ensures code compatibility with the real robot, which behaves the same way.
+| What happens | Why | What helps |
+|---|---|---|
+| `ImportError: Webots controller module not found` | the program was not started by Webots | make it the robot's controller and press ▶ in Webots |
+| `No module named 'pib3'` | Webots uses another Python | `runtime.ini`, see [above](#webots-project-setup) |
+| The robot does not move, no message | the simulation is paused | press ▶ in Webots |
+| Movements in a loop are jerky or slow | every command waits until the joint is there | `async_=True` in loops |
+| A joint hardly moves with `async_=True` | only one step passed after the command | go on stepping, or leave out `async_=True` |
+| `This world was saved with moved joints` | the world was saved while or after the robot moved | reload the world, then save |
+| The joint stops short of its target | the target is outside its range | pib3 names the limit once |

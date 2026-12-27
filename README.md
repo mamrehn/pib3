@@ -21,9 +21,11 @@ Repository statistics:
 | 📐 **Multiple Units** | Work in percent (0-100%), degrees, or radians |
 | ✍️ **Trajectory Generation** | Convert 2-D images to 3-D robot arm drawing trajectories |
 | 🖐️ **Hand Poses** | Pre-defined gestures or custom poses saved as JSON |
-| 📷 **Camera Streaming** | Real-time camera image subscription |
-| 🤖 **AI Vision** | On-device detection/segmentation with model switching |
+| 📷 **Camera** | pib's camera image, as a NumPy array or a file |
+| 🤖 **AI Vision** | Things, people, hands and faces, recognized on the camera |
+| 🔊 **Voice and Ears** | Speech, sounds and recordings, on the robot or your computer |
 | 📊 **IMU Sensors** | Accelerometer and gyroscope data streaming |
+| 🩺 **`robot.diagnose()`** | Prints what is wrong and what to do about it |
 
 ## Installation
 
@@ -112,7 +114,7 @@ git --version
 
 #### Windows on ARM (Snapdragon X, Surface Pro 11)
 
-Not supported natively: neither `roboticstoolbox-python` nor `opencv-python-headless`
+Not supported natively: neither `roboticstoolbox-python` nor `opencv-python`
 publishes `win_arm64` wheels, so both would have to be compiled from source — and building
 OpenCV that way is impractical. Install the **x64** build of Python and let Windows run it
 under emulation, or use an x64 machine or WSL2.
@@ -141,14 +143,23 @@ to it latches. Further motion commands raise `pib3.EmergencyStopError` until
 ```python
 import pib3
 
-# Same API works on all backends
+def nod(pib):
+    pib.set_joint(pib3.Joint.TILT_HEAD, 60)
+    pib.set_joint(pib3.Joint.TILT_HEAD, 40)
 
-with pib3.Webots() as sim:             # Webots simulation
-    sim.run_trajectory("output.json")
+with pib3.Webots() as sim:                       # simulated, as a Webots controller
+    nod(sim)
 
-with pib3.Robot(host="...") as robot:  # Real robot
-    robot.run_trajectory("output.json")
+with pib3.Robot(host="172.26.34.149") as robot:  # the real robot
+    nod(robot)
 ```
+
+`172.26.34.149` stands for the address of your robot. Set the environment
+variable `PIB3_HOST` to it, and `Robot()` without an address is enough.
+
+Something does not work? `robot.diagnose()` checks the connection, the motors
+and their power, the emergency stop, the camera and the AI models, and prints
+what to do.
 
 ### Joint Control
 
@@ -157,7 +168,7 @@ from pib3 import Robot, Joint
 
 with Robot(host="172.26.34.149") as robot:
     # Set joints with IDE autocomplete
-    robot.set_joint(Joint.TURN_HEAD, 50.0)    # 50% of range
+    robot.set_joint(Joint.TURN_HEAD, 70.0)    # 0 = left, 50 = middle, 100 = right
     robot.set_joint(Joint.ELBOW_LEFT, 75.0)
 
     # Read current position
@@ -173,9 +184,12 @@ with Robot(host="172.26.34.149") as robot:
     # Slower, for a first run
     robot.set_joint(Joint.ELBOW_LEFT, 20.0, speed=30.0)
 
-    # Save and restore poses
-    saved_pose = robot.get_joints()
+    # Save and restore poses, of the whole robot or of a group
+    saved_pose = robot.get_joints("left_arm")
     robot.set_joints(saved_pose)
+
+    # Back to the robot's own rest pose, slowly
+    robot.go_home()
 ```
 
 ### Hand Poses
@@ -197,7 +211,8 @@ import pib3
 trajectory = pib3.generate_trajectory("drawing.png")
 trajectory.to_json("output.json")
 
-
+with pib3.Robot(host="172.26.34.149") as robot:   # try it in Webots first
+    robot.run_trajectory("output.json")
 ```
 
 ### Camera & AI Vision
@@ -206,9 +221,9 @@ trajectory.to_json("output.json")
 from pib3 import Robot, AIModel
 
 with Robot(host="172.26.34.149") as robot:
-    # Stream camera frames
-    sub = robot.subscribe_camera_image(lambda jpeg: print(f"{len(jpeg)} bytes"))
-    sub.unsubscribe()
+    frame = robot.camera.get_frame()
+    frame.save("what_pib_sees.jpg")
+    pixels = frame.to_numpy()                     # BGR, for OpenCV
 
     # AI object detection — typed results with class names. The robot runs
     # the model while this client holds it; leaving the with-block releases it.
@@ -245,11 +260,15 @@ with pib3.Webots() as sim:               # inside a Webots controller
     sim.ai.set_model("recognition")      # simulator ground truth, no model
 
     while sim.step():                    # step() renders the next frame
-        img = sim.camera.get_frame().to_numpy()      # BGR, like the robot
-        for det in sim.ai.get_detections():
+        for det in sim.ai.get_detections(latest_only=True):
             x, _ = det.bbox.center                   # 0..1 across the image
-            sim.set_joint(Joint.TURN_HEAD, 50 + 60 * (x - 0.5), async_=True)
+            head = sim.get_joint(Joint.TURN_HEAD, timeout=0)
+            sim.set_joint(Joint.TURN_HEAD, head + 20 * (x - 0.5), async_=True)
+            break
 ```
+
+The new target starts from where the head *is*: the camera turns with the head,
+so `x` says how far it still has to go.
 
 Differences worth knowing:
 
@@ -277,8 +296,19 @@ with Robot(host="172.26.34.149") as robot:
     def on_imu(data):
         accel = data['linear_acceleration']
         print(f"Accel: ({accel['x']:.2f}, {accel['y']:.2f}, {accel['z']:.2f}) m/s²")
-    
-    sub = robot.subscribe_imu(on_imu, data_type="full")   # 100 Hz, fixed
+
+    with robot.subscribe_imu(on_imu, data_type="full"):   # 100 Hz, fixed
+        robot.sleep(2)
+```
+
+### Speech and Sound
+
+```python
+from pib3 import Robot, save_audio_file
+
+with Robot(host="172.26.34.149") as robot:
+    robot.speak("Hallo, ich bin pib!")                    # German by default
+    save_audio_file("recording.wav", robot.record_audio(duration=3))
 ```
 
 ## Documentation

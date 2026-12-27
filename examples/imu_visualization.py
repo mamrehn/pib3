@@ -30,11 +30,7 @@ from collections import deque
 
 import numpy as np
 
-try:
-    from pib3 import Robot
-    HAS_PIB3 = True
-except ImportError:
-    HAS_PIB3 = False
+from pib3 import Robot
 
 try:
     import matplotlib.pyplot as plt
@@ -79,7 +75,7 @@ def demo_accelerometer(robot, duration: float = 5.0):
 
     print(f"Reading accelerometer for {duration}s...")
     sub = robot.subscribe_imu(on_accel, data_type="accelerometer")
-    time.sleep(duration)
+    robot.sleep(duration)
     sub.unsubscribe()
 
     # Statistics
@@ -133,7 +129,7 @@ def demo_gyroscope(robot, duration: float = 5.0):
 
     print(f"Reading gyroscope for {duration}s...")
     sub = robot.subscribe_imu(on_gyro, data_type="gyroscope")
-    time.sleep(duration)
+    robot.sleep(duration)
     sub.unsubscribe()
 
     # Statistics
@@ -183,7 +179,7 @@ def demo_full_imu(robot, duration: float = 5.0):
 
     print(f"Reading full IMU for {duration}s...")
     sub = robot.subscribe_imu(on_imu, data_type="full")
-    time.sleep(duration)
+    robot.sleep(duration)
     sub.unsubscribe()
 
     print(f"\nCollected {len(samples)} samples")
@@ -280,9 +276,10 @@ def demo_realtime_plot(robot, duration: float = 30.0):
     sub = robot.subscribe_imu(on_imu, data_type="full")
 
     try:
-        ani = FuncAnimation(fig, update, interval=50, blit=True, cache_frame_data=False)
+        animation = FuncAnimation(fig, update, interval=50, blit=True, cache_frame_data=False)
         plt.tight_layout()
         plt.show(block=True)
+        del animation            # without a name it would be deleted at once
     finally:
         sub.unsubscribe()
 
@@ -360,8 +357,7 @@ Note: This example requires the physical robot with OAK-D Lite camera.
     )
     parser.add_argument(
         "--host",
-        default="172.26.34.149",
-        help="Robot IP address (default: 172.26.34.149)"
+        help="address of the robot (default: the environment variable PIB3_HOST)"
     )
     parser.add_argument(
         "--port",
@@ -383,16 +379,9 @@ Note: This example requires the physical robot with OAK-D Lite camera.
     )
     args = parser.parse_args()
 
-    if not HAS_PIB3:
-        print("Error: pib3 not installed.")
-        print("Install with: pip install 'pib3 @ git+https://github.com/mamrehn/pib3.git'")
-        return
-
-    print(f"Connecting to robot at {args.host}:{args.port}...")
-
     try:
         with Robot(host=args.host, port=args.port) as robot:
-            print(f"Connected: {robot.is_connected}")
+            print(f"Connected to {robot.host}.")
 
             if args.demo in ("accel", "all"):
                 samples = demo_accelerometer(robot, args.duration)
@@ -415,12 +404,7 @@ Note: This example requires the physical robot with OAK-D Lite camera.
             print("\n=== Demo complete ===")
 
     except ConnectionError as e:
-        print(f"Connection failed: {e}")
-        print("\nTroubleshooting:")
-        print("1. Check robot is powered on and connected to network")
-        print("2. Verify rosbridge_server is running on the robot")
-        print(f"3. Confirm IP address is correct: {args.host}")
-        print("\nNote: This example requires the physical robot with OAK-D Lite camera.")
+        print(e)
     except KeyboardInterrupt:
         print("\nInterrupted by user")
 

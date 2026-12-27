@@ -1,22 +1,16 @@
 # Code Style Guide
 
-Coding conventions and standards for pib3.
+Conventions for pib3. Many people who read this code are learning to program: readable beats clever.
 
 ## Python Style
 
-We follow [PEP 8](https://pep8.org/) with these specifics:
-
-### Line Length
-
-- Maximum 100 characters (relaxed from PEP 8's 79)
-- Docstrings and comments: 80 characters preferred
+[PEP 8](https://peps.python.org/pep-0008/), with lines of up to 100 characters.
 
 ### Imports
 
 ```python
 # Standard library
 import math
-import os
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -29,329 +23,139 @@ from pib3.config import TrajectoryConfig
 from pib3.types import Sketch, Stroke
 ```
 
-### Naming Conventions
+Import large or optional packages (`cv2`, `sounddevice`, `ultralytics`, `mediapipe`) inside the function that needs them, so that `import pib3` stays quick and works without them.
 
-```python
-# Modules: lowercase with underscores
-trajectory.py
-proto_converter.py
+### Names
 
-# Classes: CamelCase
-class RobotBackend:
-class TrajectoryConfig:
+| What | Style | Example |
+|------|-------|---------|
+| Modules, functions, methods, variables | lowercase with underscores | `image_to_sketch()` |
+| Classes | CamelCase | `TrajectoryConfig` |
+| Constants | uppercase with underscores | `DEFAULT_HOST` |
+| Private | leading underscore | `_to_backend_format()` |
 
-# Functions/methods: lowercase with underscores
-def image_to_sketch():
-def get_joint():
-
-# Constants: UPPERCASE with underscores
-WEBOTS_OFFSET = 0.0
-DEFAULT_TOLERANCE = 0.001
-
-# Private: leading underscore
-def _internal_helper():
-_cached_result = None
-```
+Say the unit in the name or in the docstring when a number has one: `max_reach_mm`, `timeout` in seconds.
 
 ## Type Hints
 
-Always include type hints for public functions:
+Public functions have type hints:
 
 ```python
 from typing import Dict, List, Optional, Union
-import numpy as np
 
-def set_joint(
-    self,
-    name: str,
-    position: float,
-    unit: str = "percent",
-    async_: bool = True,
-) -> bool:
-    """Set a joint position."""
-    ...
+from pib3 import Joint
+
 
 def get_joints(
-    self,
-    names: Optional[List[str]] = None,
+    names: Union[str, List[Union[str, Joint]], None] = None,
+    unit: str = "percent",
+    timeout: Optional[float] = None,
 ) -> Dict[str, float]:
-    """Get multiple joint positions."""
+    """Read several joint positions."""
     ...
-```
-
-### Common Types
-
-```python
-from typing import Callable, Dict, List, Optional, Tuple, Union
-from pathlib import Path
-import numpy as np
-from numpy.typing import NDArray
-
-# Path types
-ImageInput = Union[str, Path, np.ndarray, "PIL.Image.Image"]
-
-# Callback types
-ProgressCallback = Callable[[int, int], None]
-IKProgressCallback = Callable[[int, int, bool], None]
-
-# Array types
-JointArray = NDArray[np.float64]  # Shape: (n_joints,)
-WaypointArray = NDArray[np.float64]  # Shape: (n_waypoints, n_joints)
 ```
 
 ## Docstrings
 
-Use Google-style docstrings:
+Google style. The first line says what the function does for its caller. Everything a caller has to know belongs here: units, what happens without a connection, which exceptions there are.
 
 ```python
-def image_to_sketch(
-    image: ImageInput,
-    config: Optional[ImageConfig] = None,
-) -> Sketch:
-    """
-    Convert an image to a Sketch for trajectory generation.
+from typing import Optional
 
-    Processes the input image to extract contours, simplifies them,
-    and returns a normalized Sketch object.
+from pib3 import ImageConfig, Sketch
+
+
+def image_to_sketch(image, config: Optional[ImageConfig] = None) -> Sketch:
+    """Turn a picture into strokes that the robot can draw.
 
     Args:
-        image: Input image. Can be:
-            - Path to image file (str or Path)
-            - NumPy array (grayscale, RGB, or RGBA)
-            - PIL Image object
-        config: Optional processing configuration. If None,
-            uses default ImageConfig.
+        image: Path of a picture, a NumPy array, or a PIL image.
+        config: How to find the lines. None uses the defaults.
 
     Returns:
-        A Sketch object containing normalized strokes.
+        The strokes, with coordinates from 0 to 1.
 
     Raises:
-        FileNotFoundError: If image path doesn't exist.
-        ValueError: If image format is not supported.
+        FileNotFoundError: If there is no such file.
 
-    Example:
+    Examples:
         >>> sketch = image_to_sketch("drawing.png")
-        >>> print(f"Extracted {len(sketch)} strokes")
-        Extracted 15 strokes
-
-        >>> from pib3 import ImageConfig
-        >>> config = ImageConfig(threshold=100)
-        >>> sketch = image_to_sketch("light_sketch.jpg", config)
+        >>> print(len(sketch), "strokes")
     """
+    ...
 ```
 
-### Class Docstrings
+!!! note "`Examples:`, not `Example:`"
+    The API pages are built from the docstrings. Only the plural is shown as code there.
 
-```python
-class Trajectory:
-    """
-    Container for robot joint trajectories.
-
-    Stores a sequence of joint positions (waypoints) along with
-    metadata about the trajectory source and generation.
-
-    Attributes:
-        joint_names: List of joint names in order.
-        waypoints: Array of shape (n_waypoints, n_joints) in radians.
-        metadata: Dictionary with source info, timestamps, etc.
-
-    Example:
-        >>> trajectory = Trajectory.from_json("path.json")
-        >>> print(f"Trajectory has {len(trajectory)} waypoints")
-        >>> trajectory.to_json("output.json")
-    """
-```
+`tests/test_docs.py` checks the code in all docstrings and on all pages of this documentation: it must be valid Python and use only names, methods and arguments that pib3 has.
 
 ## Error Handling
 
-### Use Specific Exceptions
+Say what is wrong **and what to do about it**. The reader is often a student whose program worked a minute ago.
 
 ```python
-# Good: specific exception with context
-if not path.exists():
-    raise FileNotFoundError(f"Image file not found: {path}")
-
-if threshold < 0 or threshold > 255:
-    raise ValueError(f"Threshold must be 0-255, got {threshold}")
-
-# Bad: generic exception
-raise Exception("Something went wrong")
+def check_threshold(threshold: int) -> None:
+    # Good: a specific exception that names the value and the allowed range
+    if not 0 <= threshold <= 255:
+        raise ValueError(f"threshold must be 0-255, got {threshold}")
 ```
 
-### Document Exceptions
+- Mistakes of the caller (wrong unit, unknown joint) raise `ValueError` or `TypeError` right away, before anything moves.
+- Things that can go wrong while a robot is running (a lost message, a missing picture) return `False`, `None` or an empty list, and log a hint. A program should not crash in the middle of a movement because of one lost camera image.
+- Hints for beginners belong in `pib3/backends/hints.py`, in German and English.
 
-```python
-def connect(self) -> None:
-    """
-    Connect to the robot.
+## Threads
 
-    Raises:
-        ConnectionError: If unable to connect within timeout.
-        ValueError: If host address is invalid.
-    """
-```
-
-## Classes
-
-### Dataclasses for Configuration
-
-```python
-from dataclasses import dataclass, field
-from typing import Optional
-
-@dataclass
-class PaperConfig:
-    """Configuration for drawing paper position."""
-
-    start_x: float = 0.15
-    center_y: float = 0.15
-    height_z: float = 0.74
-    size: float = 0.12
-    drawing_scale: float = 0.9
-
-    def __post_init__(self):
-        if self.size <= 0:
-            raise ValueError(f"Paper size must be positive, got {self.size}")
-```
-
-### Abstract Base Classes
-
-```python
-from abc import ABC, abstractmethod
-
-class RobotBackend(ABC):
-    """Abstract base class for robot control backends."""
-
-    @abstractmethod
-    def connect(self) -> None:
-        """Connect to the robot."""
-        ...
-
-    @abstractmethod
-    def disconnect(self) -> None:
-        """Disconnect from the robot."""
-        ...
-
-    # Concrete method with default implementation
-    def __enter__(self):
-        self.connect()
-        return self
-
-    def __exit__(self, *args):
-        self.disconnect()
-```
+- Callbacks from the robot arrive in other threads: protect shared values with a lock, and keep callbacks short.
+- Never wait without a time limit, and never with a bare `time.sleep()` in a function that `stop()` has to interrupt.
 
 ## Testing
 
-### Test Structure
+Every fix starts with a test that shows the bug. Tests need neither a robot nor Webots: `tests/fake_robot.py` is a small rosbridge server that behaves like pib, and `tests/fake_webots.py` replaces Webots' `controller` module.
 
 ```python
+import numpy as np
 import pytest
-from pib3 import image_to_sketch, Sketch
+
+from pib3 import ImageConfig, Sketch, image_to_sketch
+
+
+@pytest.fixture
+def circle():
+    """A black circle on white paper."""
+    import cv2
+
+    picture = np.full((200, 200), 255, dtype=np.uint8)
+    cv2.circle(picture, (100, 100), 60, 0, 5)
+    return picture
+
 
 class TestImageToSketch:
-    """Tests for image_to_sketch function."""
-
-    def test_from_file_path(self, tmp_path):
-        """Should load image from file path."""
-        # Arrange
-        image_path = tmp_path / "test.png"
-        create_test_image(image_path)
-
-        # Act
-        sketch = image_to_sketch(image_path)
-
-        # Assert
+    def test_finds_the_circle(self, circle):
+        sketch = image_to_sketch(circle)
         assert isinstance(sketch, Sketch)
         assert len(sketch) > 0
 
-    def test_invalid_path_raises(self):
-        """Should raise FileNotFoundError for missing file."""
+    def test_missing_file(self):
         with pytest.raises(FileNotFoundError):
-            image_to_sketch("nonexistent.png")
+            image_to_sketch("there_is_no_such_file.png")
 
-    @pytest.mark.parametrize("threshold", [0, 128, 255])
-    def test_threshold_values(self, threshold, sample_image):
-        """Should accept valid threshold values."""
-        config = ImageConfig(threshold=threshold)
-        sketch = image_to_sketch(sample_image, config)
-        assert isinstance(sketch, Sketch)
+    @pytest.mark.parametrize("threshold", [64, 128, 192])
+    def test_threshold(self, circle, threshold):
+        assert len(image_to_sketch(circle, ImageConfig(threshold=threshold))) > 0
 ```
 
-### Fixtures
-
-```python
-import pytest
-import numpy as np
-
-@pytest.fixture
-def sample_image():
-    """Create a simple test image."""
-    img = np.zeros((100, 100), dtype=np.uint8)
-    img[25:75, 25:75] = 255  # White square
-    return img
-
-@pytest.fixture
-def sample_sketch():
-    """Create a simple test sketch."""
-    from pib3 import Sketch, Stroke, Point
-    return Sketch([
-        Stroke([Point(0.0, 0.0), Point(1.0, 1.0)]),
-    ])
-```
+- Test what a user sees (positions, return values, messages), not how it is done inside.
+- Wait for a condition with a time limit instead of sleeping for a fixed time.
+- Never play or record real sound, never open a window, and never listen to the keyboard in a test: connect with `estop_keys=False, stop_button=False`.
 
 ## Comments
 
-### When to Comment
+Explain why, not what:
 
 ```python
-# Good: clarify complex logic
-# Use damped least squares to avoid singularities near joint limits
-J_damped = J.T @ np.linalg.inv(J @ J.T + damping * np.eye(6))
-
-# Bad: restating the code
-# Subtract 1.0 from radians
-webots_pos = radians - 1.0
-```
-
-### TODO Comments
-
-```python
-# TODO(username): Implement caching for repeated IK solutions
-# TODO: Add support for right arm drawing (issue #42)
-```
-
-## File Organization
-
-```python
-"""
-Module docstring explaining purpose.
-
-This module provides functionality for X.
-"""
-
-# Imports (grouped and sorted)
-import ...
-
-# Constants
-CONSTANT = value
-
-# Type aliases
-MyType = ...
-
-# Classes
-class MyClass:
-    ...
-
-# Functions
-def my_function():
-    ...
-
-# Private helpers
-def _helper():
-    ...
-
-# Module-level code (if any)
-if __name__ == "__main__":
-    ...
+def limit(speed: float) -> float:
+    # The servos ignore speeds below 1 deg/s and then never arrive.
+    return max(1.0, speed)
 ```

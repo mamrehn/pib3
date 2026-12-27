@@ -5,8 +5,8 @@ AI Model Demo
 Runs AI models on the OAK-D Lite of the robot (or on the simulated camera in
 Webots):
 1. Listing the models the robot offers
-2. Object detection (YOLO26n)
-3. Body pose (YOLO26n-pose)
+2. Object detection (YOLO26s)
+3. Body pose (YOLO26s-pose)
 4. Hand landmarks
 5. Two models at once
 6. Timing a model switch
@@ -18,7 +18,7 @@ start or stop rebuilds the camera pipeline, which takes a few seconds.
 Requirements:
     pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
 
-Usage:
+Usage (without --host: the robot named by the environment variable PIB3_HOST):
     python model_switching_demo.py --host 172.26.34.149
     python model_switching_demo.py --demo list
     python model_switching_demo.py --demo detection
@@ -32,11 +32,7 @@ Note:
 import argparse
 import time
 
-try:
-    from pib3 import AIModel, Robot
-    HAS_PIB3 = True
-except ImportError:
-    HAS_PIB3 = False
+from pib3 import AIModel, Robot
 
 
 def demo_list_models(robot):
@@ -86,18 +82,18 @@ def demo_model(robot, model, read, describe, title, duration):
             polls += 1
             for item in items:
                 print(f"  {describe(item)}")
-        time.sleep(0.5)
+        robot.sleep(0.5)
     print(f"  {polls} polls with results, {robot.ai.fps:.1f} results/s")
 
 
 def demo_together(robot, duration):
     """Run two models at once; the camera has 16 cores to share."""
-    print("\n=== YOLO26n and pose together ===")
+    print("\n=== Objects and body pose together ===")
     robot.ai.set_model(AIModel.YOLO26S)
-    if not robot.ai.start_model(AIModel.POSE_YOLO):      # keeps YOLO26n running
+    if not robot.ai.start_model(AIModel.POSE_YOLO):      # YOLO26S keeps running
         print("  The robot did not start the second model.")
         return
-    time.sleep(duration)
+    robot.sleep(duration)
     for model in (AIModel.YOLO26S, AIModel.POSE_YOLO):
         dets = robot.ai.get_detections(timeout=1.0, latest_only=True, model=model)
         print(f"  {model.value}: {len(dets)} detection(s) in the newest frame")
@@ -124,8 +120,7 @@ Examples:
   python model_switching_demo.py --demo detection --duration 10
         """
     )
-    parser.add_argument("--host", default="172.26.34.149",
-                        help="Robot IP address (default: 172.26.34.149)")
+    parser.add_argument("--host", help="address of the robot (default: PIB3_HOST)")
     parser.add_argument("--port", type=int, default=9090,
                         help="Rosbridge port (default: 9090)")
     parser.add_argument("--demo",
@@ -135,14 +130,8 @@ Examples:
                         help="Duration for each model test in seconds (default: 5)")
     args = parser.parse_args()
 
-    if not HAS_PIB3:
-        print("Error: pib3 not installed.")
-        print("Install with: pip install 'pib3 @ git+https://github.com/mamrehn/pib3.git'")
-        return
-
-    print(f"Connecting to robot at {args.host}:{args.port}...")
     with Robot(host=args.host, port=args.port) as robot:
-        print("Connected.")
+        print(f"Connected to {robot.host}.")
         try:
             if args.demo in ("list", "all"):
                 demo_list_models(robot)

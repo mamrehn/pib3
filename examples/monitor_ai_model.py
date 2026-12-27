@@ -19,14 +19,12 @@ from pib3 import Robot
 
 def main():
     parser = argparse.ArgumentParser(description="Monitor the AI models of the robot")
-    parser.add_argument("--host", default="172.26.34.149", help="Robot IP address")
+    parser.add_argument("--host", help="address of the robot (default: PIB3_HOST)")
     parser.add_argument("--seconds", type=float, default=30.0, help="How long to watch")
     args = parser.parse_args()
 
-    print(f"Connecting to robot at {args.host}...")
-
     with Robot(host=args.host) as robot:
-        print("Connected.")
+        print(f"Connected to {robot.host}.")
         last = {}
 
         def on_status(message):
@@ -42,14 +40,12 @@ def main():
                 print(f"  {model['model_id']:36s} {model['state']:9s} "
                       f"{model['fps']:6.1f} results/s{extra}")
 
-        sub = robot.subscribe_ai_status(on_status)
         print(f"\nWatching for {args.seconds:.0f} seconds. Press Ctrl+C to exit early.")
-        try:
-            time.sleep(args.seconds)
-        except KeyboardInterrupt:
-            print("\nStopped by user.")
-        finally:
-            sub.unsubscribe()
+        with robot.subscribe_ai_status(on_status):        # ends with the block
+            try:
+                time.sleep(args.seconds)
+            except KeyboardInterrupt:
+                print("\nStopped by user.")
 
 
 if __name__ == "__main__":

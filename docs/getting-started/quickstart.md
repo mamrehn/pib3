@@ -1,191 +1,124 @@
 # Quick Start
 
-## Prerequisites
+## Install
 
 ```bash
 pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
 ```
 
+Details for Windows, Linux and macOS: [Installation](installation.md).
+
 ---
 
-## Image to Trajectory
+## Your First Program
 
-### Generate Trajectory
+Switch on "Motor current" in Cerebra, keep clear of the arms, and have the **space bar** in reach: it stops the robot (see [Safety](safety.md)).
+
+```python
+from pib3 import Joint, Robot
+
+with Robot(host="172.26.34.149") as robot:        # the address of your pib
+    robot.default_speed = 45                      # slowly, for the first time
+    robot.set_joint(Joint.TURN_HEAD, 70)          # 0 = left, 50 = middle, 100 = right
+    robot.set_joint(Joint.TURN_HEAD, 50)
+    print("elbow:", robot.get_joint(Joint.ELBOW_LEFT), "%")
+```
+
+Nothing moves, or no connection? This prints what is wrong and what to do:
+
+```python
+from pib3 import Robot
+
+with Robot(host="172.26.34.149") as robot:
+    robot.diagnose()
+```
+
+---
+
+## The Same Program in Webots
+
+Use `pib3.Webots()` instead of `Robot(...)`. Webots starts the program itself, as the *controller* of the simulated pib; `python my_program.py` in a terminal does not work. [Webots](../api/backends/webots.md) shows how to set up a project.
+
+```python
+import pib3
+from pib3 import Joint
+
+with pib3.Webots() as sim:
+    sim.set_joint(Joint.TURN_HEAD, 70)
+    sim.sleep(1)                                  # simulated time, not time.sleep()
+    sim.go_home()
+```
+
+---
+
+## See
+
+```python
+from pib3 import AIModel, Robot
+
+with Robot(host="172.26.34.149") as robot:
+    robot.camera.get_frame().save("what_pib_sees.jpg")
+
+    robot.ai.set_model(AIModel.YOLO26S)
+    for thing in robot.ai.get_detections(latest_only=True):
+        print(f"{thing.label}: {thing.confidence:.0%}")
+```
+
+More: [Camera, AI & IMU](../tutorials/camera-ai-imu.md).
+
+---
+
+## Speak and Listen
+
+```python
+from pib3 import Robot, save_audio_file
+
+with Robot(host="172.26.34.149") as robot:
+    robot.speak("Hallo, ich bin pib!")            # German is the default voice
+    recording = robot.record_audio(duration=3)
+    save_audio_file("what_pib_hears.wav", recording)
+```
+
+More: [Audio System](../api/audio.md).
+
+---
+
+## Draw
+
+pib3 turns a picture (dark lines on white) into movements of the arm:
 
 ```python
 import pib3
 
-# Convert image to robot trajectory
 trajectory = pib3.generate_trajectory("my_drawing.png")
-trajectory.to_json("my_trajectory.json")
-print(f"Generated {len(trajectory)} waypoints")
+trajectory.to_json("my_drawing.json")
+print(trajectory)
 ```
 
-### Visualize in Simulation (Do this before running on real robot!)
-
-```python
-from pib3 import Webots, Trajectory
-
-trajectory = Trajectory.from_json("my_trajectory.json")
-with Webots() as sim:
-    sim.run_trajectory(trajectory)
-```
-
-### Execute on Robot
-
-```python
-from pib3 import Robot, Trajectory
-
-trajectory = Trajectory.from_json("my_trajectory.json")
-with Robot(host="172.26.34.149") as robot:
-    robot.run_trajectory(trajectory)
-```
-
----
-
-## Joint Control
-
-pib3 uses percentage-based control: **0%** = min, **100%** = max, **50%** = middle.
-
-```python
-from pib3 import Robot, Joint
-
-with Robot(host="172.26.34.149") as robot:
-    # Move single joint
-    robot.set_joint(Joint.TURN_HEAD, 50.0)
-
-    # Read position
-    pos = robot.get_joint(Joint.ELBOW_LEFT)
-    print(f"Elbow at {pos:.1f}%")
-
-    # Save and restore pose
-    saved_pose = robot.get_joints()
-    robot.set_joint(Joint.ELBOW_LEFT, 25.0)
-    robot.set_joints(saved_pose)  # Restore
-
-    # Using radians
-    robot.set_joint(Joint.ELBOW_LEFT, 1.25, unit="rad")
-```
-
----
-
-## Webots Visualization
-
-### Run Trajectory
-
-```python
-from pib3 import Webots, Trajectory
-
-trajectory = Trajectory.from_json("my_trajectory.json")
-with Webots() as viz:
-    viz.run_trajectory(trajectory)
-```
-
-### Interactive Mode
-
-```python
-from pib3 import Webots
-
-viz = Webots()
-viz.connect()
-viz.launch_interactive()  # Sliders at http://localhost:8001
-# 3D view at http://localhost:52000
-# Press Ctrl+C to exit
-```
-
----
-
-## Step-by-Step Processing
-
-For more control over the pipeline:
+Watch the drawing in Webots first, then let the real arm draw it:
 
 ```python
 import pib3
 
-# Step 1: Image → Sketch (2D strokes)
-sketch = pib3.image_to_sketch("drawing.png")
-print(f"Extracted {len(sketch)} strokes")
-
-# Step 2: Sketch → Trajectory (3D robot motion)
-trajectory = pib3.sketch_to_trajectory(sketch)
-print(f"Generated {len(trajectory)} waypoints")
-
-# Step 3: Save or execute
-trajectory.to_json("output.json")
+with pib3.Robot(host="172.26.34.149") as robot:   # in Webots: pib3.Webots()
+    robot.run_trajectory("my_drawing.json")
 ```
 
----
-
-## Custom Configuration
-
-```python
-import pib3
-from pib3 import TrajectoryConfig, PaperConfig, ImageConfig
-
-config = TrajectoryConfig(
-    paper=PaperConfig(
-        size=0.15,           # 15cm paper
-        height_z=0.74,       # Table height
-        drawing_scale=0.9,   # Use 90% of paper
-    ),
-    image=ImageConfig(
-        threshold=100,       # Darker threshold
-        simplify_tolerance=3.0,
-    ),
-)
-
-trajectory = pib3.generate_trajectory("drawing.png", config=config)
-```
-
----
-
-## Audio System
-
-Play audio, record from microphones, and use text-to-speech:
-
-```python
-from pib3 import Robot, AudioOutput, AudioInput
-
-with Robot(host="172.26.34.149") as robot:
-    # Text-to-speech (German by default)
-    robot.speak("Hallo, ich bin pib!")
-
-    # Play on local speakers
-    robot.speak("Hello!", output=AudioOutput.LOCAL)
-
-    # Play a WAV file on the robot
-    robot.play_file("sound.wav", output=AudioOutput.ROBOT)
-
-    # Record 5 seconds from local microphone
-    audio_data = robot.record_audio(duration=5.0, input_source=AudioInput.LOCAL)
-
-    # Play recorded audio back on robot
-    robot.play_audio(audio_data, output=AudioOutput.ROBOT)
-```
-
-See the [Audio System API](../api/audio.md) for complete documentation.
+More: [Image to Trajectory](../tutorials/image-to-trajectory.md).
 
 ---
 
 ## Joint Names
 
+Type `Joint.` in your editor to see them all.
+
 | Group | Joints |
 |-------|--------|
-| **Head** | `turn_head_motor`, `tilt_forward_motor` |
-| **Left Arm** | `shoulder_vertical_left`, `shoulder_horizontal_left`, `upper_arm_left_rotation`, `elbow_left`, `lower_arm_left_rotation`, `wrist_left` |
-| **Left Hand** | `thumb_left_opposition`, `thumb_left_stretch`, `index_left_stretch`, `middle_left_stretch`, `ring_left_stretch`, `pinky_left_stretch` |
-| **Right Arm/Hand** | Same as left, replace `_left` with `_right` |
+| `head` | `TURN_HEAD`, `TILT_HEAD` |
+| `left_arm` | `SHOULDER_VERTICAL_LEFT`, `SHOULDER_HORIZONTAL_LEFT`, `UPPER_ARM_LEFT_ROTATION`, `ELBOW_LEFT`, `LOWER_ARM_LEFT_ROTATION`, `WRIST_LEFT` |
+| `left_hand` | `THUMB_LEFT_OPPOSITION`, `THUMB_LEFT_STRETCH`, `INDEX_LEFT`, `MIDDLE_LEFT`, `RING_LEFT`, `PINKY_LEFT` |
+| `right_arm`, `right_hand` | the same with `RIGHT` |
 
 ---
 
-## Troubleshooting
-
-| Issue | Solution |
-|-------|----------|
-| No IK solutions | Move paper closer, use smaller scale |
-| Robot not responding | Check power, rosbridge, IP: `ping 172.26.34.149` |
-| Joints not reaching targets | [Calibrate joint limits](calibration.md) |
-
----
-
-**Next:** [Calibration](calibration.md) | [Image to Trajectory](../tutorials/image-to-trajectory.md) | [Controlling the Robot](../tutorials/controlling-robot.md) | [Audio System](../api/audio.md)
+**Next:** [Controlling the Robot](../tutorials/controlling-robot.md) | [Camera, AI & IMU](../tutorials/camera-ai-imu.md) | [Calibration](calibration.md) | [Audio System](../api/audio.md)

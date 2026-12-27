@@ -14,10 +14,12 @@ long form (`datatypes/srv/ApplyJointTrajectory`); rosbridge resolves both.
 |------|------|------|------------------|
 | `/apply_joint_trajectory` | service | `datatypes/srv/ApplyJointTrajectory` | moving joints in `motor_mode="ros"` |
 | `/joint_trajectory` | topic, robot → client | `trajectory_msgs/msg/JointTrajectory` | joint positions (`get_joint`) |
-| `/get_joint_position` | service | `datatypes/srv/GetJointPosition` | not used |
+| `/get_joint_position` | service | `datatypes/srv/GetJointPosition` | the first reading of a joint in `motor_mode="ros"` |
 | `/motor_settings` | topic, robot → client | `datatypes/msg/MotorSettings` | the settings cache |
 | `/apply_motor_settings` | service | `datatypes/srv/ApplyMotorSettings` | changing motor settings |
 | `/motor_current` | topic, robot → client | `diagnostic_msgs/msg/DiagnosticStatus` | not used |
+| `/solid_state_relay_state` | topic, robot → client | `datatypes/msg/SolidStateRelayState` | `robot.motors_powered`; a hint when the motors have no power |
+| `/pib3/emergency_stop` | topic, client → clients | `std_msgs/msg/String` | the emergency stop of all pib3 programs on this robot |
 
 ### Units
 
@@ -69,6 +71,12 @@ the motor, `values[0].value` its current in mA as a string, and `level` turns
 `WARN` from 1500 mA. The robot publishes it once per second and whenever the
 servo bricklet reports a change.
 
+### Motor power
+
+Cerebra's switch "Motor current" is a relay in the supply of the servos. The
+robot publishes its state as `bool turned_on` once per second, if it has one.
+Without power the servos take every command, and nothing moves.
+
 ### Motor settings
 
 `/apply_motor_settings` takes a `MotorSettings` and answers
@@ -106,5 +114,8 @@ The model services (`/list_models`, `/start_model`, `/stop_model`,
 !!! note "Service calls that take longer than 5 s"
     rosbridge abandons a service call after 5 s unless the `call_service`
     message names a `timeout`. roslibpy never sends one, so pib3 builds the
-    message itself for `/start_model` and `/stop_model`, where the camera
-    answers only after rebuilding its pipeline.
+    message itself, for every service it calls (`robot.ros.call()`).
+
+!!! note "Messages over 10 MB"
+    rosbridge closes the connection when a message is longer than 10 MB. pib3
+    sends long sounds in pieces for this reason.

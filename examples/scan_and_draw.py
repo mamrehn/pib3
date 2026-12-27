@@ -1,261 +1,104 @@
 #!/usr/bin/env python3
 """
-Scan and Draw Proof of Concept
+Look around, pick something, draw it: sense, plan, act.
 
-This script demonstrates a full "Sense-Plan-Act" loop:
-1.  **Sense**: Scan the environment by moving the head and processing AI detections.
-2.  **Plan**: Select a random detected object and generate a drawing trajectory.
-3.  **Act**: Draw the object using the "clenched fist" (pencil grip) mode.
+1. Sense: the head turns, the AI notes what it sees and where the head pointed.
+2. Plan:  a small icon of one of these things becomes an arm trajectory.
+3. Act:   the arm draws it with a pen in the closed fist.
 
-Requirements:
-    pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
-    pip install Pillow numpy
+Usage:
+    python scan_and_draw.py --host 172.26.34.149
+    python scan_and_draw.py --no-draw        # only look around
 
-Note:
-    This example requires the physical robot with OAK-D Lite camera.
-    Camera/AI features are not available in Webots simulation yet.
+Without --host the robot named by the environment variable PIB3_HOST is used.
+
+The sheet of paper lies where pib3 puts it by itself; `trajectory.metadata`
+says where. Set `config.paper` to the place of your own sheet (see "Custom
+Configurations" in the documentation), and try a new drawing in Webots first.
 """
 
 import argparse
-import time
 import random
-import threading
 from pathlib import Path
-from typing import Dict, List, Tuple
-import PIL.Image
-import PIL.ImageDraw
-import PIL.ImageFont
+
+import cv2
+import numpy as np
 
 import pib3
-from pib3 import AIModel, Robot, Joint, generate_trajectory, TrajectoryConfig, PaperConfig
+from pib3 import AIModel, EmergencyStopError, Joint, Robot, TrajectoryConfig
 
 
-def ensure_icons_exist(output_dir: Path):
-    """Generate simple placeholder icons for common detections."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    
-    icons = {
-        "person": "웃",
-        "cup": "U",
-        "bottle": "[]",
-        "tv": "[_]",
-        "laptop": "/_/",
-        "keyboard": "...",
-        "mouse": "o",
-        "cell phone": "[]",
-        "default": "?"
-    }
-    
-    font_size = 80
-    image_size = (100, 100)
-    
-    for name, symbol in icons.items():
-        filename = output_dir / f"{name.replace(' ', '_')}.png"
-        if not filename.exists():
-            img = PIL.Image.new('RGB', image_size, color=(255, 255, 255))
-            draw = PIL.ImageDraw.Draw(img)
-            
-            # Simple text-based icon
-            try:
-                # Try to use a default font
-                font = PIL.ImageFont.load_default()
-                # Scale up isn't easy with default font, but we'll stroke the shape manually if needed
-                # For PoC, we validly assume simple shapes or large text if font available
-                # Let's just draw the text centralized
-                draw.text((25, 25), symbol, fill=(0, 0, 0))
-            except Exception:
-                pass
-                
-            # Draw a box border
-            draw.rectangle([(0,0), (99,99)], outline=(0,0,0), width=2)
-            
-            # Draw symbol (simulated with lines for robustness)
-            if name == "person":
-                # Head
-                draw.ellipse([(40, 20), (60, 40)], outline=(0,0,0), width=2)
-                # Body
-                draw.line([(50, 40), (50, 70)], fill=(0,0,0), width=2)
-                # Arms
-                draw.line([(30, 50), (70, 50)], fill=(0,0,0), width=2)
-                # Legs
-                draw.line([(50, 70), (30, 90)], fill=(0,0,0), width=2)
-                draw.line([(50, 70), (70, 90)], fill=(0,0,0), width=2)
-            elif name == "cup":
-                 draw.arc([(30, 30), (70, 80)], 0, 180, fill=(0,0,0), width=2)
-                 draw.line([(30, 30), (30, 55)], fill=(0,0,0), width=2)
-                 draw.line([(70, 30), (70, 55)], fill=(0,0,0), width=2)
-            elif name == "bottle":
-                draw.rectangle([(40, 20), (60, 90)], outline=(0,0,0), width=2)
-                draw.line([(45, 20), (45, 10)], fill=(0,0,0), width=2)
-                draw.line([(55, 20), (55, 10)], fill=(0,0,0), width=2)
-            else:
-                 # Default circle
-                 draw.ellipse([(20, 20), (80, 80)], outline=(0,0,0), width=2)
-                 draw.text((40, 45), "?", fill=(0,0,0))
-
-            img.save(filename)
-            print(f"Generated icon: {filename}")
+def look_around(robot):
+    """Turn the head from left to right. Returns {label: (confidence, head)}."""
+    found = {}
+    robot.set_joint(Joint.TURN_HEAD, 10)               # small values: left
+    robot.set_joint(Joint.TURN_HEAD, 90, speed=20, async_=True)
+    for _ in range(40):                                # 8 seconds
+        head = robot.get_joint(Joint.TURN_HEAD)
+        # latest_only: older results belong to where the head was before.
+        for thing in robot.ai.get_detections(timeout=0.2, latest_only=True):
+            if thing.confidence > found.get(thing.label, (0.5,))[0]:
+                found[thing.label] = (thing.confidence, head)
+        robot.sleep(0.2)
+    robot.set_joint(Joint.TURN_HEAD, 50)
+    return found
 
 
-class SceneScanner:
-    """Remembers where the head pointed when each object was seen best."""
-
-    def __init__(self, robot):
-        self.robot = robot
-        # Label -> info dict
-        self.detected_objects: Dict[str, dict] = {}
-        self.lock = threading.Lock()
-        self.is_scanning = False
-        self._thread = None
-
-    def start(self):
-        self.is_scanning = True
-        self._thread = threading.Thread(target=self._scan, daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        self.is_scanning = False
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-
-    def _scan(self):
-        while self.is_scanning:
-            # Only the newest frame: older ones would be filed under a head
-            # position the head has already left.
-            for det in self.robot.ai.get_detections(timeout=0.5, latest_only=True):
-                if det.confidence >= 0.5:
-                    self._remember(det.label, det.confidence)
-
-    def _remember(self, label, conf):
-        with self.lock:
-            # Store if new or better confidence
-            if label not in self.detected_objects or conf > self.detected_objects[label]['confidence']:
-                # Get current head position in percent (0-100)
-                try:
-                    head_pos = self.robot.get_joint(Joint.TURN_HEAD, unit="percent")
-                except Exception:
-                    head_pos = None
-
-                self.detected_objects[label] = {
-                    'confidence': conf,
-                    'head_position': head_pos,
-                    'timestamp': time.time()
-                }
+def icon(label):
+    """A simple picture of the thing, black on white."""
+    image = np.full((200, 200), 255, np.uint8)
+    if label == "person":
+        cv2.circle(image, (100, 50), 25, 0, 3)
+        for start, end in (((100, 75), (100, 130)), ((55, 95), (145, 95)),
+                           ((100, 130), (65, 185)), ((100, 130), (135, 185))):
+            cv2.line(image, start, end, 0, 3)
+    elif label in ("cup", "wine glass", "bowl"):
+        cv2.polylines(image, [np.array([[50, 50], [65, 160], [135, 160], [150, 50]])], True, 0, 3)
+    elif label in ("bottle", "vase"):
+        cv2.polylines(image, [np.array([[85, 20], [115, 20], [115, 60], [135, 90], [135, 180],
+                                        [65, 180], [65, 90], [85, 60]])], True, 0, 3)
+    elif label in ("tv", "laptop", "cell phone", "book", "keyboard"):
+        cv2.rectangle(image, (35, 60), (165, 145), 0, 3)
+    else:
+        cv2.circle(image, (100, 100), 60, 0, 3)
+    return image
 
 
 def main():
-
-    print(f'piB3 version: {pib3.__version__}')
-
-    host_michael = '172.26.34.222', 'Michael'
-    host_wolfgang = '172.26.46.47', 'Wolfgang'
-    host_richard = '172.26.30.35', 'Richard'
-    host_martin = '172.26.34.149', 'Martin'  # robot with arms
-
-    host_ip, host_name = host_wolfgang
-
-    print(f'I choose you "{host_name}"!')
-
-    parser = argparse.ArgumentParser(description="Scan and Draw PoC")
-    parser.add_argument("--host", default=host_ip, help="Robot IP")
+    parser = argparse.ArgumentParser(description="Look around, pick something, draw it.")
+    parser.add_argument("--host", help="address of the robot (default: PIB3_HOST)")
+    parser.add_argument("--no-draw", action="store_true", help="only look around")
     args = parser.parse_args()
 
-    # 1. Setup Resources
-    icon_dir = Path(__file__).parent / "icons"
-    ensure_icons_exist(icon_dir)
-
-    print(f"Connecting to robot at {args.host}...")
     try:
         with Robot(host=args.host) as robot:
-            print("Connected.")
-            
-            # 2. Configure AI Model
-            # YOLO26n: general detection, 80 COCO classes (a few seconds to start)
-            print("Starting the YOLO26n model...")
+            print(f"Connected to {robot.host}. Starting the AI model ...")
             if not robot.ai.set_model(AIModel.YOLO26S):
-                print("The robot did not start the model; see the warning above.")
+                return                                 # the log says why
+            found = look_around(robot)
+            robot.ai.stop()
+            for label, (confidence, head) in found.items():
+                print(f"  {label}: {confidence:.0%}, seen with the head at {head:.0f} %")
+            if not found:
+                print("  nothing recognized")
+            if args.no_draw:
                 return
-            
-            # 3. Start Scanning Routine
-            scanner = SceneScanner(robot)
-            scanner.start()
-            
-            print("Starting scan sequence...")
-            
-            # Look Left
-            print("Turning head LEFT (100%)...")
-            robot.set_joint(Joint.TURN_HEAD, 100)
-            time.sleep(2.0)
-            
-            # Look Right
-            print("Turning head RIGHT (0%)...")
-            robot.set_joint(Joint.TURN_HEAD, 0)
-            time.sleep(2.0)
-            
-            # Look Center
-            print("Centering head (50%)...")
-            robot.set_joint(Joint.TURN_HEAD, 50)
-            time.sleep(1.0)
-            
-            scanner.stop()
-            
-            # 4. Select Object
-            detections = scanner.detected_objects
-            print("\nScan complete. Detected objects:")
-            for label, info in detections.items():
-                head_str = f"{info['head_position']:.0f}%" if info['head_position'] is not None else "unknown"
-                print(f"  - {label}: {info['confidence']:.2f} (at head={head_str})")
-            
-            if not detections:
-                print("No objects detected. Drawing default icon.")
-                selected_label = "default"
-            else:
-                selected_label = random.choice(list(detections.keys()))
-                # Map COCO class ID/Name to file if necessary. 
-                # Assuming the label comes as a string name for now.
-                # If it's an int, we might need a map. 
-                # pib3's latest backend usually sends strings if using SDK 2.x, 
-                # but standard ROS messages might be IDs. 
-                # For safety, let's coerce to string.
-                selected_label = str(selected_label)
-                
-            print(f"Selected object to draw: {selected_label}")
-            
-            # Find matching icon
-            icon_path = icon_dir / f"{selected_label}.png"
-            if not icon_path.exists():
-                print(f"Icon for {selected_label} not found, using default.")
-                icon_path = icon_dir / "default.png"
-                
-            # 5. Generate Drawing Trajectory
-            print(f"Generating trajectory from {icon_path}...")
-            
-            # Configure for Pencil Grip (Clenched Fist)
+
+            label = random.choice(list(found) or ["circle"])
+            file = Path(f"icon_{label.replace(' ', '_')}.png")
+            cv2.imwrite(str(file), icon(label))
+            print(f"Drawing: {label} ({file}). Computing the arm trajectory ...")
             config = TrajectoryConfig()
-            config.ik.grip_style = "pencil_grip"
-            
-            # Adjust paper for pencil grip (as per GRIP_STYLES.md)
-            config.paper.start_x = 0.35
-            config.paper.center_y = -0.24
-            config.paper.height_z = 0.83
-            config.paper.size = 0.08 # Small drawing
-            
-            try:
-                trajectory = generate_trajectory(str(icon_path), config=config)
-                print(f"Trajectory generated with {len(trajectory)} waypoints.")
-                
-                # 6. Execute Drawing
-                print("Executing drawing...")
-                robot.run_trajectory(trajectory)
-                print("Drawing complete!")
-                
-            except Exception as e:
-                print(f"Failed to generate or execute trajectory: {e}")
-                
-    except ConnectionError:
-        print("Could not connect to robot. Check IP and network.")
-    except KeyboardInterrupt:
-        print("\nStopped by user.")
+            config.ik.grip_style = "pencil_grip"       # the pen is in the closed fist
+            trajectory = pib3.generate_trajectory(file, config=config)
+            print(trajectory)
+            if robot.run_trajectory(trajectory):
+                print("Done.")
+    except ConnectionError as exc:
+        print(exc)
+    except EmergencyStopError as exc:
+        print(f"\nStopped: {exc}")
+
 
 if __name__ == "__main__":
     main()

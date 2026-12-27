@@ -39,20 +39,26 @@ graph TB
 
 ```
 pib3/
-├── __init__.py          # Public API exports
-├── config.py            # Configuration dataclasses
-├── types.py             # Core types (Stroke, Sketch)
-├── image.py             # Image → Sketch conversion
-├── trajectory.py        # Sketch → Trajectory + IK solver
-├── audio.py             # Audio playback, recording, TTS
+├── __init__.py             # public API: Robot, Webots, Joint, generate_trajectory, ...
+├── types.py                # Joint, AIModel, Stroke, Sketch, limits of the joints
+├── config.py               # configuration dataclasses
+├── hand_poses.py           # HandPose presets and hand_pose()
+├── image.py                # image → sketch
+├── trajectory.py           # sketch → trajectory, inverse kinematics
+├── dh_model.py             # the arms' DH model (torso frame, tool)
+├── safety.py               # emergency stop: keys, Ctrl+C, all programs of a robot
 ├── backends/
-│   ├── base.py          # RobotBackend ABC
-│   ├── webots.py        # Webots simulator
-│   └── robot.py         # Real robot (rosbridge)
-├── tools/
-│   └── proto_converter.py  # Webots proto → URDF
-└── resources/
-    └── pib_model.urdf   # Robot kinematic model
+│   ├── base.py             # RobotBackend: everything both robots share
+│   ├── robot.py            # the real robot: servo bricklets and ROS
+│   ├── rosbridge.py        # one connection to the robot's ROS system
+│   ├── webots.py           # the simulated robot
+│   ├── camera.py           # images and AI results (robot.camera, robot.ai)
+│   ├── webots_camera.py    # the same for the simulation
+│   ├── sim_ai.py           # AI models that run on this computer
+│   ├── audio.py            # playing, recording, Piper text-to-speech
+│   └── hints.py            # messages about mistakes that fail silently
+├── tools/                  # python -m pib3.tools.<name>
+└── resources/              # robot model, joint limits
 ```
 
 ## Data Flow
@@ -65,7 +71,6 @@ sequenceDiagram
     participant image.py
     participant trajectory.py
     participant Backend
-    participant audio.py
 
     User->>image.py: image_to_sketch("drawing.png")
     image.py->>image.py: Load & grayscale
@@ -76,22 +81,30 @@ sequenceDiagram
     User->>trajectory.py: sketch_to_trajectory(sketch)
     trajectory.py->>trajectory.py: Map 2D → 3D points
     trajectory.py->>trajectory.py: Solve IK for each point
-    trajectory.py->>trajectory.py: Interpolate & smooth
+    trajectory.py->>trajectory.py: Interpolate failed points
     trajectory.py-->>User: Trajectory
 
     User->>Backend: run_trajectory(trajectory)
     Backend->>Backend: Convert to backend format
     Backend->>Backend: Execute waypoints
-
-    User->>audio.py: speak("Hello!")
-    audio.py->>audio.py: TTS synthesis (Piper)
-    audio.py->>Backend: Play audio data
-    Backend->>Backend: Stream to speaker
-
-    User->>audio.py: record_audio(duration=5.0)
-    audio.py->>Backend: Capture from microphone
-    audio.py-->>User: Audio data (numpy int16)
 ```
+
+### A motor command
+
+```mermaid
+flowchart LR
+    U["robot.set_joint(...)"] --> B["base.py<br/>name, unit, limits,<br/>emergency stop"]
+    B --> W["webots.py<br/>speed ramp,<br/>simulation steps"]
+    B --> R["robot.py"]
+    R -->|direct| T["servo bricklets"]
+    R -->|"motor_mode='ros'"| Q["rosbridge.py"] --> M["motor node"]
+```
+
+### Images and AI results
+
+The robot's camera publishes messages, the simulation creates the same messages
+on this computer. Both go through the same receivers and become the same Python
+objects, so a program does not notice the difference.
 
 ## Core Components
 
@@ -101,17 +114,13 @@ The fundamental data types for representing drawings:
 
 ```python
 @dataclass
-class Point:
-    x: float  # 0.0 to 1.0 (normalized)
-    y: float  # 0.0 to 1.0 (normalized)
-
-@dataclass
 class Stroke:
-    points: List[Point]  # Ordered points in one stroke
+    points: np.ndarray           # shape (N, 2), each 0.0 to 1.0
+    closed: bool = False         # the last point is connected to the first
 
 @dataclass
 class Sketch:
-    strokes: List[Stroke]  # Collection of strokes
+    strokes: List[Stroke]
 ```
 
 All coordinates are normalized to [0, 1] for resolution independence.
@@ -130,30 +139,20 @@ class Trajectory:
 
 ### Backend Interface
 
-All backends implement the same interface:
+`RobotBackend` holds what both robots share; `RealRobotBackend` and
+`WebotsBackend` implement a few methods below it (`_set_joints_impl`,
+`_get_joints_radians`, `_execute_waypoints`, `_halt_motion`, ...). A program
+therefore uses the same methods on both:
 
-```python
-from pib3 import Joint
-
-class RobotBackend(ABC):
-    # Connection
-    def connect(self) -> None: ...
-    def disconnect(self) -> None: ...
-
-    # Joint control (accepts Joint enum or str)
-    def set_joint(self, name: Joint | str, position: float, unit: str = "percent") -> bool: ...
-    def get_joint(self, name: Joint | str, unit: str = "percent") -> Optional[float]: ...
-    def set_joints(self, positions: Dict[Joint | str, float], unit: str = "percent") -> bool: ...
-    def get_joints(self, names: List[Joint | str] = None, unit: str = "percent") -> Dict[str, float]: ...
-
-    # Trajectory
-    def run_trajectory(self, trajectory: Trajectory, rate_hz: float = 20.0) -> bool: ...
-
-    # Audio
-    def speak(self, text: str, output: AudioOutput = AudioOutput.ROBOT) -> None: ...
-    def play_audio(self, audio_data: np.ndarray, output: AudioOutput = AudioOutput.ROBOT) -> None: ...
-    def record_audio(self, duration: float, input_source: AudioInput = AudioInput.LOCAL) -> np.ndarray: ...
-```
+| | Methods |
+|---|---|
+| Connection | `connect`, `disconnect`, `with ... as robot` |
+| Joints | `set_joint`, `set_joints`, `set_joints_pose`, `set_joints_sequence`, `go_home`, `get_joint`, `get_joints` |
+| Trajectories | `run_trajectory` |
+| Time | `sleep` |
+| Emergency stop | `stop`, `resume`, `stopped`, `enable_estop_key`, ... |
+| Images and AI | `camera.*`, `ai.*` |
+| Sound | `speak`, `play_audio`, `play_file`, `record_audio`, `set_volume`, `stop_audio` |
 
 See the [Base Backend API](../api/backends/base.md) for complete documentation.
 

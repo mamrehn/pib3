@@ -30,19 +30,15 @@ Something not working? Run examples/webots_camera_check.py — it diagnoses the
 camera, the mounting and the recognition setup one step at a time.
 """
 
-import cv2
-
 import pib3
 from pib3 import Joint
 
-# Head turn, in percent of the joint range. 50 % is straight ahead.
-CENTRE = 50.0
-
-# Raising TURN_HEAD moves the image content LEFT, i.e. dx/djoint is negative
-# (measured at -0.032 per % with examples/webots_camera_check.py). So the
-# correction is ADDED: a target right of centre (x > 0.5) needs a larger joint
-# value. K = 31 would centre in a single step; 20 leaves comfortable margin.
-# In the course world the head never settles from K = 90 on.
+# Raising TURN_HEAD turns the head to the right, so the image content moves
+# LEFT: by 0.032 of the image width per percent (measured with
+# examples/webots_camera_check.py). So the correction is ADDED: a target right
+# of the centre (x > 0.5) needs a larger joint value. K = 31 would centre it
+# in a single step; 20 leaves comfortable margin. In the course world the head
+# never settles from K = 90 on.
 GAIN = 20.0
 DEAD_ZONE = 0.02     # in image units: ignore sub-2 % errors or the head jitters
 
@@ -50,21 +46,17 @@ DEAD_ZONE = 0.02     # in image units: ignore sub-2 % errors or the head jitters
 def main():
     with pib3.Webots() as sim:
         # --- 1. a single image ---------------------------------------
-        # The camera is enabled by the first get_frame(), and Webots needs a
-        # step after enabling before an image exists. So the first call
-        # legitimately returns None — wait for a real frame instead of
-        # assuming one is there.
-        frame = None
-        while frame is None and sim.step():
-            frame = sim.camera.get_frame()
-
+        # new=True lets the simulation run until the camera has delivered an
+        # image. Without it the very first call returns None: Webots needs a
+        # step after switching a camera on.
+        frame = sim.camera.get_frame(new=True)
         img = frame.to_numpy()                   # HxWx3, BGR — OpenCV order
         print(f"frame {frame.frame_id}: {img.shape[1]}x{img.shape[0]}")
-        cv2.imwrite("view.png", img)             # imshow needs a GUI build
+        frame.save("view.png")
 
         # --- 2. what the robot sees -----------------------------------
         # "recognition" is the simulator's ground truth: exact boxes, no
-        # model, confidence always 1.0. Swap in AIModel.YOLO26N to run a real
+        # model, confidence always 1.0. Swap in AIModel.YOLO26S to run a real
         # network on the same frames (pip install "pib3[sim] @ git+https://github.com/mamrehn/pib3.git").
         sim.ai.set_model("recognition")
 
@@ -92,8 +84,9 @@ def main():
         # step() returns False when Webots shuts the controller down, so it
         # doubles as the loop condition. It is also what produces the next
         # image: without it you would re-read the same frame forever.
-        target = CENTRE
+        step = 0
         while sim.step():
+            step += 1
             # latest_only=True matters: the default returns EVERY buffered
             # frame, so a loop reading the first entry would keep acting on a
             # detection from before the head moved.
@@ -111,17 +104,19 @@ def main():
             x, _ = biggest.bbox.center            # 0..1 across the image
             error = x - 0.5                       # >0 means "target is right of centre"
 
+            head = sim.get_joint(Joint.TURN_HEAD)
             if abs(error) > DEAD_ZONE:
-                # Incremental, so it works from any head position — unlike
-                # "joint = 50 + K*error", which silently assumes the head
-                # started centred.
-                target = min(max(target + GAIN * error, 0.0), 100.0)
+                # From where the head IS. "50 + K * error" would only be right
+                # for a camera that does not turn with the head, and adding to
+                # the last target would run away: the head needs time to follow.
+                target = min(max(head + GAIN * error, 0.0), 100.0)
                 # async_=True is essential in a control loop: the blocking
                 # form waits for the joint to arrive and stalls the
                 # simulation, so no new frame would ever appear.
                 sim.set_joint(Joint.TURN_HEAD, target, async_=True)
 
-            print(f"{biggest.label:>10}  x={x:.2f}  head={target:5.1f} %", end="\r")
+            if step % 30 == 0:                    # about once per second
+                print(f"{biggest.label}: x={x:.2f}, head={head:.1f} %")
 
 
 if __name__ == "__main__":

@@ -1,572 +1,216 @@
 # Audio System
 
-The pib3 audio system provides unified audio playback, recording, text-to-speech (TTS), and device management capabilities that work seamlessly across both the real robot and Webots simulation.
-
-## Overview
-
-The audio system consists of several key components:
-
-- **Audio Playback**: Play raw audio data or WAV files on local speakers, robot speakers, or both
-- **Audio Recording**: Record from local microphone or robot's microphone array
-- **Text-to-Speech**: Synthesize speech using Piper TTS with German and English voices
-- **Device Management**: List and select specific speakers and microphones
-- **Output/Input Routing**: Control where audio plays/records using `AudioOutput` and `AudioInput` enums
-
-## Audio Format
-
-All audio in the pib3 system uses a standardized format:
-
-- **Sample rate**: 16000 Hz (16kHz)
-- **Channels**: 1 (Mono)
-- **Bit depth**: 16-bit signed integers (int16)
-
-## Quick Start
+Play sounds, speak and record, on the robot or on your computer, with the same
+methods on the real robot and in Webots.
 
 ```python
-from pib3 import Robot, AudioOutput, AudioInput
-import numpy as np
+from pib3 import AudioInput, AudioOutput, Robot, save_audio_file
 
 with Robot(host="172.26.34.149") as robot:
-    # Text-to-speech (German speech model and on the robot device by default)
-    robot.speak("Hallo! Ich bin pib, dein freundlicher Roboter.")
+    robot.speak("Hallo! Ich bin pib.")                        # the robot's own voice
+    robot.play_file("sound.wav")                              # on the robot
+    robot.play_file("sound.wav", output=AudioOutput.LOCAL)    # on your computer
 
-    # Play on local speakers only
-    robot.speak("Testing local audio", output=AudioOutput.LOCAL)
-
-    # Play on both robot and laptop
-    robot.speak("Playing everywhere!", output=AudioOutput.LOCAL_AND_ROBOT)
-
-    # Play a WAV file (on the robot device)
-    robot.play_file("sound.wav", output=AudioOutput.ROBOT)
-
-    # Generate and play a tone
-    tone = (np.sin(2 * np.pi * 440 * np.linspace(0, 1, 16000)) * 16000).astype(np.int16)
-    robot.play_audio(tone, output=AudioOutput.ROBOT)
-
-    # Record from local microphone - returns numpy int16 array
-    audio_data = robot.record_audio(duration=5.0, input_source=AudioInput.LOCAL)
-
-    # Record from robot microphone
-    audio_data = robot.record_audio(duration=5.0, input_source=AudioInput.ROBOT)
-
-    # The same audio_data format works for playback!
-    robot.play_audio(audio_data)
-
-    # List available devices
-    for device in robot.get_audio_output_devices():
-        print(f"Speaker: {device}")
-    for device in robot.get_audio_input_devices():
-        print(f"Microphone: {device}")
+    recording = robot.record_audio(duration=5.0)              # the robot's microphone
+    recording = robot.record_audio(5.0, input_source=AudioInput.LOCAL)
+    save_audio_file("recording.wav", recording)
+    robot.play_audio(recording)
 ```
 
-## AudioOutput Enum
+## Methods
 
-The `AudioOutput` enum controls where audio is played:
+| Method | What it does |
+|--------|--------------|
+| [`speak()`][pib3.backends.base.RobotBackend.speak] | say a text |
+| [`play_audio()`][pib3.backends.base.RobotBackend.play_audio] | play samples |
+| [`play_file()`][pib3.backends.base.RobotBackend.play_file] | play a WAV file of your computer |
+| [`stop_audio()`][pib3.backends.base.RobotBackend.stop_audio] | silence: end the sound, drop what waits |
+| [`set_volume()`][pib3.backends.base.RobotBackend.set_volume] | how loud, from 0 to 100 |
+| [`record_audio()`][pib3.backends.base.RobotBackend.record_audio] | record for a fixed time |
+| [`record_to_file()`][pib3.backends.base.RobotBackend.record_to_file] | record into a WAV file |
+| [`set_audio_output()`][pib3.backends.base.RobotBackend.set_audio_output] / [`set_audio_input()`][pib3.backends.base.RobotBackend.set_audio_input] | change where this robot object plays and records by default |
+
+Playing, speaking and recording never raise because of the sound system. If
+something does not work, for example because this computer has no speaker, they
+log the reason and return `False` (recording: `None`). They do raise if the
+robot is asked for but was never connected.
+
+## Where the sound goes
+
+`output=` and `input_source=` name the device; without them the backend's
+default counts.
+
+| | `Robot` | `Webots` |
+|---|---|---|
+| default output | `AudioOutput.ROBOT` | `AudioOutput.LOCAL` |
+| default input | `AudioInput.ROBOT` | `AudioInput.LOCAL` |
+| `AudioOutput.LOCAL` | your computer | your computer |
+| `AudioOutput.ROBOT` | the robot | your computer (the simulation has no speaker) |
+| `AudioOutput.LOCAL_AND_ROBOT` | both, roughly at the same time | your computer, once |
+| `AudioInput.LOCAL` | your computer's microphone | your computer's microphone |
+| `AudioInput.ROBOT` | the robot's microphone | your computer's microphone |
 
 ```python
-from pib3 import AudioOutput
-
-# Available options:
-AudioOutput.LOCAL              # Play on local machine (laptop) speakers only
-AudioOutput.ROBOT              # Play on robot speakers only
-AudioOutput.LOCAL_AND_ROBOT    # Play on both simultaneously
+robot.set_audio_output(AudioOutput.LOCAL)     # from now on: this computer
+robot.speak("Hallo")
+robot.set_audio_output(None)                  # back to the robot
 ```
 
-### Backend-Specific Behavior
+Local sound does not need the robot: `Robot()` without `connect()` can play,
+speak and record on your computer.
 
-- **Real Robot**: Default is `AudioOutput.ROBOT`
-  - `LOCAL`: Plays on your laptop/computer
-  - `ROBOT`: Sends audio to robot via `/audio_playback` ROS topic
-  - `LOCAL_AND_ROBOT`: Plays on both (best-effort synchronization)
+## Audio data
 
-- **Webots Simulation**: Default is `AudioOutput.LOCAL`
-  - `LOCAL`: Plays on your laptop/computer
-  - `ROBOT`: Automatically redirects to `LOCAL` (no robot speakers in simulation)
-  - `LOCAL_AND_ROBOT`: Automatically redirects to `LOCAL` (no duplication)
+pib3 works with 16-bit mono samples (`int16`) at 16000 samples per second, and
+returns recordings like that. It accepts what numpy code usually produces:
 
-## AudioInput Enum
-
-The `AudioInput` enum controls where audio is recorded from:
-
-```python
-from pib3 import AudioInput
-
-# Available options:
-AudioInput.LOCAL    # Record from local machine (laptop) microphone
-AudioInput.ROBOT    # Record from robot's microphone array
-```
-
-### Backend-Specific Behavior
-
-- **Real Robot**: Default is `AudioInput.ROBOT`
-  - `LOCAL`: Records from your laptop/computer microphone
-  - `ROBOT`: Records from robot via the `/audio_stream` ROS topic
-
-- **Webots Simulation**: Default is `AudioInput.LOCAL`
-  - `LOCAL`: Records from your laptop/computer microphone
-  - `ROBOT`: Automatically redirects to `LOCAL` (no robot microphone in simulation)
-
-## API Reference
-
-### Playback Methods
-
-#### `play_audio()`
-
-Play raw audio data.
-
-```python
-robot.play_audio(
-    data: Union[bytes, np.ndarray, List[int]],
-    sample_rate: int = 16000,
-    output: Optional[AudioOutput] = None,
-    block: bool = True
-) -> bool
-```
-
-**Parameters:**
-
-- `data`: Audio data as bytes, numpy array (int16), or list of int16 samples
-- `sample_rate`: Sample rate in Hz (default: 16000)
-- `output`: Playback destination (LOCAL, ROBOT, LOCAL_AND_ROBOT). If None, uses backend default
-- `block`: If True, wait for playback to complete before returning
-
-**Returns:** `True` if playback succeeded
-
-**Example:**
+- `int16` arrays, lists of whole numbers and `bytes` are samples already,
+- floats from -1.0 to 1.0 are scaled to the full range,
+- stereo arrays `(samples, 2)` are mixed to mono,
+- any `sample_rate=`; pib3 converts it for the device.
 
 ```python
 import numpy as np
 
-# Generate a 440Hz tone for 1 second
-sample_rate = 16000
-t = np.linspace(0, 1.0, sample_rate, dtype=np.float32)
-tone = (np.sin(2 * np.pi * 440 * t) * 16000).astype(np.int16)
+rate = 16000
+t = np.arange(2 * rate) / rate                              # two seconds
+tone = 0.5 * np.sin(2 * np.pi * 440 * t)                    # half volume
 
-# Play on robot
-robot.play_audio(tone, output=AudioOutput.ROBOT)
+fade = np.linspace(0, 1, rate // 10)                        # no click at the ends
+tone[:len(fade)] *= fade
+tone[-len(fade):] *= fade[::-1]
 
-# Play on both robot and laptop
-robot.play_audio(tone, output=AudioOutput.LOCAL_AND_ROBOT)
+robot.play_audio(tone, sample_rate=rate)
 ```
 
----
+!!! tip "Calculate in floats"
+    An `int16` array cannot be multiplied in place by a fade of floats; numpy
+    raises an error. Do the maths in floats from -1.0 to 1.0 and hand those to
+    `play_audio()`.
 
-#### `play_file()`
+WAV files may have 8, 16, 24 or 32 bits, any sample rate, and one or two
+channels.
 
-Play audio from a WAV file.
+## Speaking
+
+`speak()` uses the robot's own voice on the robot, and
+[Piper](https://github.com/OHF-Voice/piper1-gpl) on your computer. On a robot
+that has no voice, pib3 generates the speech with Piper and streams it there.
 
 ```python
-robot.play_file(
-    filepath: Union[str, Path],
-    output: Optional[AudioOutput] = None,
-    block: bool = True
-) -> bool
+robot.speak("Hallo! Wie geht es dir?")                      # German is the default
+robot.speak("Hello! How are you?", language="en")           # the robot's voice, in English
+robot.speak("Hallo!", voice="M2")                           # another voice of the robot
+robot.speak("Hello!", voice="en_US-lessac-medium")          # a Piper voice
 ```
 
-**Parameters:**
+- **Voices of the robot:** `"F1"` to `"F5"` (female) and `"M1"` to `"M5"`
+  (male), only on the real robot. `language=` is the language of the text.
+- **Voices of Piper:** any name from
+  [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices). The
+  default is `"de_DE-thorsten-high"`. The language is part of the voice. A voice
+  is downloaded on first use (20 to 110 MB) and kept in
+  `~/.cache/pib3/piper_models/`.
+- **`use_robot_tts=True`** (real robot) allows only the robot's voice, `False`
+  only Piper. Without it, pib3 picks the one that suits `output` and `voice`,
+  and takes the other if that fails.
 
-- `filepath`: Path to WAV file
-- `output`: Playback destination. If None, uses backend default
-- `block`: If True, wait for playback to complete
+## While the program goes on
 
-**Returns:** `True` if playback succeeded
-
-**Example:**
+With `block=False`, `speak()`, `play_audio()` and `play_file()` return at once.
+Several texts are spoken one after the other, never at the same time:
 
 ```python
-# Play a sound effect on robot
-robot.play_file("sounds/beep.wav", output=AudioOutput.ROBOT)
-
-# Play background music locally while robot works
-robot.play_file("music.wav", output=AudioOutput.LOCAL, block=False)
+robot.speak("Ich drehe jetzt den Kopf.", block=False)
+robot.set_joint(Joint.TURN_HEAD, 80.0)                      # moves while it speaks
+robot.speak("Fertig.")                                      # waits for its turn
 ```
 
----
+`disconnect()`, and with it the end of a `with` block, lets the last sentence
+finish (at most 5 seconds). [`stop_audio()`][pib3.backends.base.RobotBackend.stop_audio]
+silences everything at once. The emergency stop does not: it concerns the
+motors only.
 
-### Text-to-Speech
+In Webots the simulation goes on while pib speaks, so joints that are moving
+keep moving.
 
-#### `speak()`
-
-Synthesize and play text-to-speech.
-
-On `RealRobotBackend`, `speak()` prefers the on-board
-`/play_audio_from_speech` ROS service — TTS runs on the robot itself, so
-no audio data is streamed over rosbridge. It transparently falls back to
-the base-class Piper path for `AudioOutput.LOCAL` or if the robot service
-is unavailable. `WebotsBackend` (and any other backend) uses Piper locally.
+## Recording
 
 ```python
-robot.speak(
-    text: str,
-    output: Optional[AudioOutput] = None,
-    voice: Optional[str] = None,          # Piper voice (local path only)
-    block: bool = True,
-    use_robot_tts: Optional[bool] = None, # RealRobotBackend only; None = auto
-    language: str = "de",                 # RealRobotBackend only; robot TTS language
-) -> bool
+recording = robot.record_audio(duration=5.0)
+if recording is None:
+    print("No recording, see the message above.")
 ```
 
-**Parameters:**
-
-- `text`: Text to speak
-- `output`: Playback destination. If None, uses backend default
-- `voice`: Piper voice model name (default: `"de_DE-thorsten-high"` for German). Ignored when the robot-side TTS path is taken.
-- `block`: If True, wait for speech to complete
-- `use_robot_tts` *(RealRobotBackend)*: Force robot-side TTS (`True`), force local Piper (`False`), or auto-decide (`None`, default — prefers robot TTS whenever `output` includes `ROBOT`)
-- `language` *(RealRobotBackend)*: Language code for the robot's TTS service (e.g. `"en"`, `"de"`)
-
-**Returns:** `True` if speech was played successfully
-
-**Available Voices:**
-
-- `"de_DE-thorsten-high"` - German (Thorsten voice, high quality) - **Default**
-- `"en_US-lessac-medium"` - English (Lessac voice, medium quality)
-- Other Piper voices from [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices)
-
-Voice models are automatically downloaded on first use and cached in `~/.cache/pib3/piper_models/`.
-
-**Example:**
-
-```python
-# German (default)
-robot.speak("Hallo! Wie geht es dir?")
-
-# English
-robot.speak("Hello! How are you?", voice="en_US-lessac-medium")
-
-# Play on both robot and laptop
-robot.speak("Wichtige Nachricht!", output=AudioOutput.LOCAL_AND_ROBOT)
-```
-
----
-
-### Recording Methods
-
-#### `record_audio()`
-
-Record audio for a specified duration.
-
-```python
-robot.record_audio(
-    duration: float,
-    sample_rate: int = 16000,
-    input_source: Optional[AudioInput] = None
-) -> Optional[np.ndarray]
-```
-
-**Parameters:**
-
-- `duration`: Recording duration in seconds
-- `sample_rate`: Sample rate in Hz (default: 16000)
-- `input_source`: Recording source (LOCAL or ROBOT). If None, uses backend default
-
-**Returns:** Audio data as numpy array of int16 samples, or None if failed
-
-**Example:**
-
-```python
-from pib3 import AudioInput
-from pib3.backends.audio import save_audio_file
-
-# Record from local microphone - returns numpy int16 array
-audio_data = robot.record_audio(duration=5.0, input_source=AudioInput.LOCAL)
-
-# Record from robot microphone
-audio_data = robot.record_audio(duration=5.0, input_source=AudioInput.ROBOT)
-
-# Save recording to file
-save_audio_file("recording.wav", audio_data)
-
-# Play back immediately - same format works for playback!
-robot.play_audio(audio_data)
-```
-
-> **Important:** `record_audio()` requires `AudioInput`, not `AudioOutput`. Passing `AudioOutput` will raise a `TypeError` with a helpful message.
-
----
-
-#### `record_to_file()`
-
-Record audio and save directly to a WAV file.
-
-```python
-robot.record_to_file(
-    filepath: Union[str, Path],
-    duration: float,
-    sample_rate: int = 16000,
-    input_source: Optional[AudioInput] = None
-) -> bool
-```
-
-**Parameters:**
-
-- `filepath`: Output file path (WAV format)
-- `duration`: Recording duration in seconds
-- `sample_rate`: Sample rate in Hz (default: 16000)
-- `input_source`: Recording source (LOCAL or ROBOT). If None, uses backend default
-
-**Returns:** `True` if recording was saved successfully
-
-**Example:**
-
-```python
-# Record from local microphone to file
-robot.record_to_file("my_recording.wav", duration=10.0)
-
-# Record from robot microphone
-robot.record_to_file("robot_audio.wav", duration=5.0, input_source=AudioInput.ROBOT)
-```
-
----
-
-### Device Management
-
-> **Note:** Device selection only applies to **LOCAL** audio (laptop speakers/microphones). Robot audio uses fixed ROS topics (`/audio_playback` for output, `/audio_stream` for input) with no device selection.
-
-#### `get_audio_output_devices()`
-
-List available **local** audio output (speaker) devices.
-
-```python
-robot.get_audio_output_devices() -> List[AudioDevice]
-```
-
-**Returns:** List of AudioDevice objects that support output
-
-**Example:**
-
-```python
-for device in robot.get_audio_output_devices():
-    print(device)  # e.g., "[0] Built-in Speakers (output)"
-```
-
----
-
-#### `get_audio_input_devices()`
-
-List available audio input (microphone) devices.
-
-```python
-robot.get_audio_input_devices() -> List[AudioDevice]
-```
-
-**Returns:** List of AudioDevice objects that support input
-
-**Example:**
-
-```python
-for device in robot.get_audio_input_devices():
-    print(device)  # e.g., "[1] USB Microphone (input)"
-```
-
----
-
-#### `set_audio_output_device()`
-
-Set the audio output device for local playback.
-
-```python
-robot.set_audio_output_device(
-    device: Optional[Union[int, str, AudioDevice]]
-) -> None
-```
-
-**Parameters:**
-
-- `device`: Device index (int), name substring (str), AudioDevice object, or None for system default
-
-**Example:**
-
-```python
-# List available devices
-devices = robot.get_audio_output_devices()
-for d in devices:
-    print(d)
-
-# Select by index
-robot.set_audio_output_device(0)
-
-# Select by name (substring match)
-robot.set_audio_output_device("Speakers")
-
-# Select by AudioDevice object
-robot.set_audio_output_device(devices[0])
-
-# Reset to system default
-robot.set_audio_output_device(None)
-```
-
----
-
-#### `set_audio_input_device()`
-
-Set the audio input device for local recording.
-
-```python
-robot.set_audio_input_device(
-    device: Optional[Union[int, str, AudioDevice]]
-) -> None
-```
-
-**Parameters:**
-
-- `device`: Device index (int), name substring (str), AudioDevice object, or None for system default
-
-**Example:**
-
-```python
-# List available devices
-devices = robot.get_audio_input_devices()
-for d in devices:
-    print(d)
-
-# Select by name
-robot.set_audio_input_device("USB Microphone")
-
-# Reset to system default
-robot.set_audio_input_device(None)
-```
-
----
-
-#### `get_current_audio_output_device()` / `get_current_audio_input_device()`
-
-Get the currently selected device.
-
-```python
-robot.get_current_audio_output_device() -> Optional[AudioDevice]
-robot.get_current_audio_input_device() -> Optional[AudioDevice]
-```
-
-**Returns:** Currently selected AudioDevice, or system default if None was set
-
----
-
-### Legacy Recording API
-
-#### `subscribe_audio_stream()`
-
-Subscribe to audio stream from the robot's microphone array.
-
-> **Note:** For simple recording, prefer `record_audio()`. Use this for continuous streaming or custom processing.
-
-```python
-robot.subscribe_audio_stream(
-    callback: Callable[[List[int]], None]
-) -> roslibpy.Topic
-```
-
-**Parameters:**
-
-- `callback`: Function called with list of int16 audio samples for each chunk (~1024 samples)
-
-**Returns:** Topic object (call `.unsubscribe()` to stop streaming)
-
-**Example:**
+`record_audio()` takes an `AudioInput`; an `AudioOutput` raises a `TypeError`.
+To react to sound while it comes in, subscribe to the robot's microphone:
 
 ```python
 from pib3 import AudioStreamReceiver
 
-# Using AudioStreamReceiver helper
 receiver = AudioStreamReceiver()
-sub = robot.subscribe_audio_stream(receiver.on_audio)
-
-# Record for 10 seconds
-import time
-time.sleep(10)
-sub.unsubscribe()
-
-# Save to WAV file
+with robot.subscribe_audio_stream(receiver.on_audio):
+    robot.sleep(10)
 receiver.save_wav("recording.wav")
 ```
 
----
+::: pib3.backends.audio.AudioStreamReceiver
+    options:
+      heading_level: 3
+      show_root_toc_entry: false
 
-### Helper Classes
+## Speakers and microphones of your computer
 
-#### `AudioDevice`
-
-Represents an audio device (speaker or microphone).
-
-```python
-from pib3 import AudioDevice
-
-# Properties:
-device.index       # int: Device index for sounddevice
-device.name        # str: Human-readable device name
-device.channels    # int: Number of channels supported
-device.sample_rate # float: Default sample rate
-device.is_input    # bool: True if this is an input (microphone) device
-device.is_output   # bool: True if this is an output (speaker) device
-```
-
----
-
-### Standalone Device Functions
-
-These functions work without a robot connection and can be used for device discovery.
-
-#### `list_audio_devices()`
-
-List available audio devices with optional filtering.
+The robot has one speaker and one microphone. For the sound on your computer
+you can choose:
 
 ```python
-from pib3 import list_audio_devices
+for device in robot.get_audio_output_devices():
+    print(device)                              # [0] Built-in Speakers (output)
 
-# List all devices
-all_devices = list_audio_devices()
+robot.set_audio_output_device("Headphones")    # part of the name
+robot.set_audio_output_device(3)               # or the index
+robot.set_audio_output_device(None)            # back to the system's default
 
-# List only input devices (microphones)
-inputs = list_audio_devices(input=True, output=False)
-
-# List only output devices (speakers)
-outputs = list_audio_devices(input=False, output=True)
+robot.set_audio_input_device("USB Microphone")
+print(robot.get_current_audio_input_device())
 ```
 
-**Parameters:**
+A name or index that does not exist raises a `ValueError` that lists the
+devices there are. A device that cannot do the sample rate runs at its own; pib3
+converts.
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `input` | `bool` | `True` | Include input (microphone) devices |
-| `output` | `bool` | `True` | Include output (speaker) devices |
+::: pib3.backends.audio.list_audio_devices
+    options:
+      heading_level: 3
+      show_root_toc_entry: false
 
-**Returns:** `List[AudioDevice]`
+::: pib3.backends.audio.AudioDevice
+    options:
+      heading_level: 3
+      show_root_toc_entry: false
 
-!!! note "Deprecated Functions"
-    The following functions are deprecated and will be removed in a future version:
-    
-    - `list_audio_input_devices()` → Use `list_audio_devices(input=True, output=False)`
-    - `list_audio_output_devices()` → Use `list_audio_devices(input=False, output=True)`
+## WAV files and conversion
 
----
+::: pib3.backends.audio.load_audio_file
+    options:
+      heading_level: 3
+      show_root_toc_entry: false
 
-#### `AudioStreamReceiver`
+::: pib3.backends.audio.save_audio_file
+    options:
+      heading_level: 3
+      show_root_toc_entry: false
 
-Helper class for buffering and saving audio from the robot's microphone.
+::: pib3.backends.audio.resample_audio
+    options:
+      heading_level: 3
+      show_root_toc_entry: false
 
-```python
-from pib3 import AudioStreamReceiver
-
-receiver = AudioStreamReceiver(
-    sample_rate: int = 16000,
-    max_buffer_seconds: float = 300.0
-)
-```
-
-**Methods:**
-
-- `on_audio(samples)` - Callback for incoming audio (pass to `subscribe_audio_stream()`)
-- `get_audio()` - Get buffered audio as numpy array (int16)
-- `get_audio_float()` - Get buffered audio as normalized float32 in range [-1, 1]
-- `clear()` - Clear the audio buffer
-- `save_wav(filepath)` - Save buffered audio to WAV file
-
-**Properties:**
-
-- `duration` - Duration of buffered audio in seconds
-- `sample_count` - Number of samples in buffer
-
----
+::: pib3.backends.audio.PiperTTS
+    options:
+      heading_level: 3
+      show_root_toc_entry: false
 
 ## ROS Topics and Services
 
@@ -578,257 +222,62 @@ message has no rate field, so the rate is fixed per topic.
 | Name | Kind | Direction | Format |
 |------|------|-----------|--------|
 | `/audio_playback` | topic | client → robot | 44.1 kHz; played at once, consecutive messages without gaps |
+| `/clear_playback_queue` | service | client → robot | drops what the robot has not played yet |
 | `/audio_stream` | topic | robot → client | 16 kHz (the robot falls back to its microphone's own rate if it lacks 16 kHz), 1024 samples per message |
 | `/play_audio_from_speech` | service | client → robot | text to speech on the robot |
 | `/play_audio_from_file` | service | client → robot | plays a WAV file that is already on the robot |
+| `/set_volume` | service | client → robot | volume of the robot's loudspeaker, `percent` 0 to 100 |
 
 pib3 resamples to 44.1 kHz before it publishes to `/audio_playback`
 (`ROBOT_PLAYBACK_SAMPLE_RATE`); audio sent at another rate plays too fast or
-too slow.
+too slow. It sends long sounds in pieces of a few seconds, because rosbridge
+closes a connection that sends a message of more than 10 MB.
 
 `/play_audio_from_speech` (`datatypes/srv/PlayAudioFromSpeech`) takes `speech`
-(the text), `gender`, `language`, `join` (wait until playback has finished)
-and `tts_engine` (empty selects the robot's local voice).
-`/play_audio_from_file` (`datatypes/srv/PlayAudioFromFile`) takes `filepath`,
-an absolute path **on the robot**, and `join`. There is no way to upload a file
-to the robot; to play your own audio, stream it to `/audio_playback`, which is
-what `AudioOutput.ROBOT` does.
+(the text), `gender` (the voice: `F1` to `F5`, `M1` to `M5`), `language`,
+`join` (wait until playback has finished) and `tts_engine` (empty selects the
+robot's local voice). `/play_audio_from_file`
+(`datatypes/srv/PlayAudioFromFile`) takes `filepath`, an absolute path **on the
+robot**, and `join`. There is no way to upload a file to the robot; to play your
+own audio, stream it to `/audio_playback`, which is what `AudioOutput.ROBOT`
+does.
 
----
+## Installation
 
-## Installation Requirements
-
-Audio functionality is included in the core pib3 package:
+The robot's voice, speaker and microphone work with a plain pib3. Sound on your
+computer needs the `audio` extra (sounddevice and piper-tts, about 110 MB):
 
 ```bash
 pip install "pib3[audio] @ git+https://github.com/mamrehn/pib3.git"
 ```
 
-### Platform-Specific Requirements
-
-#### Linux
-
-PortAudio is required for audio playback and recording:
+On Linux, install PortAudio first:
 
 ```bash
 sudo apt-get install libportaudio2 portaudio19-dev
-pip install "pib3[audio] @ git+https://github.com/mamrehn/pib3.git"
 ```
-
-#### macOS
-
-No additional system dependencies required:
-
-```bash
-pip install "pib3[audio] @ git+https://github.com/mamrehn/pib3.git"
-```
-
-#### Windows
-
-No additional system dependencies required:
-
-```bash
-pip install "pib3[audio] @ git+https://github.com/mamrehn/pib3.git"
-```
-
----
-
-## Advanced Usage
-
-### Custom Audio Processing
-
-```python
-import numpy as np
-from pib3 import Robot, AudioOutput
-
-with Robot(host="172.26.34.149") as robot:
-    # Generate custom waveform
-    sample_rate = 16000
-    duration = 2.0
-    t = np.linspace(0, duration, int(sample_rate * duration))
-
-    # Frequency sweep from 200Hz to 800Hz
-    freq = np.linspace(200, 800, len(t))
-    audio = (np.sin(2 * np.pi * freq * t) * 16000).astype(np.int16)
-
-    # Apply fade in/out
-    fade_samples = int(0.1 * sample_rate)
-    audio[:fade_samples] *= np.linspace(0, 1, fade_samples)
-    audio[-fade_samples:] *= np.linspace(1, 0, fade_samples)
-
-    robot.play_audio(audio, output=AudioOutput.ROBOT)
-```
-
-### Recording and Playback Round-Trip
-
-```python
-from pib3 import Robot, AudioOutput, AudioInput
-
-with Robot(host="172.26.34.149") as robot:
-    # Record from robot microphone
-    robot.speak("Ich höre jetzt zu. Bitte sprechen Sie.")
-    audio_data = robot.record_audio(duration=5.0, input_source=AudioInput.ROBOT)
-
-    # Play back the recording - same format works for playback!
-    robot.speak("Das haben Sie gesagt:")
-    robot.play_audio(audio_data, output=AudioOutput.ROBOT)
-```
-
-### Device Selection Example
-
-```python
-from pib3 import Robot
-
-with Robot(host="172.26.34.149") as robot:
-    # List and select output device
-    print("Available speakers:")
-    for device in robot.get_audio_output_devices():
-        print(f"  {device}")
-
-    robot.set_audio_output_device("Headphones")  # Select by name
-
-    # List and select input device
-    print("\nAvailable microphones:")
-    for device in robot.get_audio_input_devices():
-        print(f"  {device}")
-
-    robot.set_audio_input_device(0)  # Select by index
-
-    # Now record and play with selected devices
-    audio_data = robot.record_audio(duration=3.0, input_source=AudioInput.LOCAL)
-    robot.play_audio(audio_data, output=AudioOutput.LOCAL)  # Same format!
-```
-
----
-
-## Complete Example
-
-Here's a complete example demonstrating the main audio features:
-
-```python
-from pib3 import Robot, AudioOutput, AudioInput
-import numpy as np
-
-with Robot(host="172.26.34.149") as robot:
-    # 1. Text-to-speech (German by default)
-    robot.speak("Hallo, ich bin pib!")
-    
-    # 2. Play on different outputs
-    robot.speak("On robot speakers", output=AudioOutput.ROBOT)
-    robot.speak("On local speakers", output=AudioOutput.LOCAL)
-    robot.speak("On both!", output=AudioOutput.LOCAL_AND_ROBOT)
-    
-    # 3. Play a WAV file
-    robot.play_file("notification.wav", output=AudioOutput.ROBOT)
-    
-    # 4. Generate and play a tone (440Hz for 1 second)
-    sample_rate = 16000
-    duration = 1.0
-    t = np.linspace(0, duration, int(sample_rate * duration))
-    tone = (np.sin(2 * np.pi * 440 * t) * 16000).astype(np.int16)
-    robot.play_audio(tone, output=AudioOutput.LOCAL)
-    
-    # 5. Record from microphone
-    print("Recording for 3 seconds...")
-    audio_data = robot.record_audio(duration=3.0, input_source=AudioInput.LOCAL)
-    print(f"Recorded {len(audio_data)} samples")
-    
-    # 6. Play back recording
-    robot.play_audio(audio_data, output=AudioOutput.LOCAL)
-    
-    # 7. List available devices
-    print("Output devices:")
-    for device in robot.get_audio_output_devices():
-        print(f"  {device}")
-    
-    print("Input devices:")
-    for device in robot.get_audio_input_devices():
-        print(f"  {device}")
-```
-
----
 
 ## Troubleshooting
 
-### No audio playback or recording
+**"sounddevice is required to play and record audio on this computer"**: install
+the `audio` extra, on Linux together with PortAudio (see above).
 
-**Problem:** `sounddevice not available` warning
+**"piper-tts is required for text-to-speech on this computer"**: install the
+`audio` extra, or let the robot speak (`output=AudioOutput.ROBOT`).
 
-**Solution:**
-```bash
-# Linux
-sudo apt-get install libportaudio2 portaudio19-dev
-pip install --force-reinstall "pib3 @ git+https://github.com/mamrehn/pib3.git"
+**No sound on this computer:** `robot.get_current_audio_output_device()` shows
+which device is used; choose another with `set_audio_output_device()`.
 
-# macOS/Windows
-pip install --force-reinstall "pib3 @ git+https://github.com/mamrehn/pib3.git"
-```
+**The recording is silent or `None`:** check
+`robot.get_current_audio_input_device()`, and whether the program may use the
+microphone (macOS: System Settings → Privacy & Security → Microphone; Windows:
+Settings → Privacy & security → Microphone).
 
-**If you see**: "OSError: PortAudio library not found" during `import pib3` or when running audio code
-
-- This means the Python `sounddevice` package is installed but the native PortAudio
-    library is missing or incompatible on the system.
-- Fix on Debian/Ubuntu:
-
-```bash
-sudo apt-get install libportaudio2 portaudio19-dev
-pip install --upgrade --force-reinstall sounddevice
-```
-
-After installing PortAudio, re-installing `pib3` in the virtualenv may be necessary.
-
----
-
-### TTS not working
-
-**Problem:** `piper-tts is required for text-to-speech`
-
-**Solution:**
-```bash
-pip install piper-tts
-```
-
-Voice models are downloaded automatically on first use (~20-50MB per voice).
-
----
-
-### Audio not playing on robot
-
-**Problem:** Audio plays locally but not on robot
-
-**Checklist:**
-1. Verify robot connection: `robot.is_connected` should be `True`
-2. Check output setting: Use `output=AudioOutput.ROBOT`
-3. Verify rosbridge is running on robot
-4. Check robot's audio system is functional
-
----
-
-### Recording returns empty or None
-
-**Problem:** `record_audio()` returns empty array or None
-
-**Checklist:**
-1. Check if input device is available: `robot.get_audio_input_devices()`
-2. Verify microphone permissions (especially on macOS)
-3. Try selecting a specific device: `robot.set_audio_input_device(0)`
-4. For robot recording, ensure the `/audio_stream` topic is publishing
-
----
-
-### Audio quality issues
-
-**Problem:** Distorted or choppy audio
-
-**Solutions:**
-- Ensure audio is 16kHz, mono, int16 format
-- Check network latency (for robot playback/recording)
-- Verify sample rate matches (16000 Hz)
-
----
+**No sound on the robot:** `robot.is_connected` must be `True`. Another program
+may have turned the volume down: `robot.set_volume(70)`.
 
 ## See Also
 
-- [Backends API](backends/base.md) - Base backend interface
-- [Robot Backend](backends/robot.md) - Real robot backend
-- [Webots Backend](backends/webots.md) - Simulation backend
+- [Base Backend](backends/base.md) - the methods both backends share
+- [Real Robot](backends/robot.md)
+- [Webots Simulation](backends/webots.md)

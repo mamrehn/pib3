@@ -1,342 +1,223 @@
 # Controlling the Robot
 
-Master the joint control API for precise robot manipulation.
+Move pib's head, arms and hands from a Python program.
 
 ## Objectives
 
 By the end of this tutorial, you will:
 
-- Connect to a real PIB robot
-- Control joints using percentage and radian units
-- Save and restore robot poses
-- Use verification to ensure movements complete
-- Control hand positions
+- Connect to a real pib and know how to stop it
+- Move joints in percent, degrees or radians, fast and slowly
+- Wait for a movement, or go on while the joint moves
+- Save a pose and return to it
+- Open and close the hands, and play a saved trajectory
 
 ## Prerequisites
 
 - pib3 installed: `pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"`
-- A PIB robot connected to your network
-- Rosbridge running on the robot
-- [Calibrated joint limits](../getting-started/calibration.md) (recommended)
+- A pib in the same network, with "Motor current" switched on in Cerebra (the bar at the right)
+- [Safety](../getting-started/safety.md) read: the **space bar** stops the robot
+
+No robot at hand? Everything here also works in [Webots](../api/backends/webots.md), with `pib3.Webots()` instead of `Robot(...)`.
 
 ---
 
-## Connecting to the Robot
-
-### Basic Connection
+## Connecting
 
 ```python
 from pib3 import Robot
 
-# Connect using context manager (recommended)
 with Robot(host="172.26.34.149") as robot:
-    # Robot is connected here
     print(f"Connected: {robot.is_connected}")
-    # ... control the robot ...
-# Automatically disconnected when exiting the block
 ```
 
-### Manual Connection
+Put in the address of your robot. The `with` block disconnects at its end, even if the program fails.
 
-```python
-from pib3 import Robot
+If you set the environment variable `PIB3_HOST` to the address, `Robot()` without an argument is enough, and the same program runs with every robot.
 
-robot = Robot(host="172.26.34.149", port=9090)
-robot.connect()
-
-try:
-    # Control the robot
-    print(f"Connected: {robot.is_connected}")
-finally:
-    robot.disconnect()
-```
-
-### Connection Options
-
-```python
-from pib3 import Robot
-
-robot = Robot(
-    host="172.26.34.149",  # Robot IP address
-    port=9090,             # Rosbridge port (default: 9090)
-    timeout=5.0,           # Connection timeout in seconds
-)
-```
+If something does not work, `robot.diagnose()` checks the connection, the motor current, the emergency stop, the camera and the AI models, and prints what to do.
 
 ---
 
-## Percentage-Based Control
-
-The percentage system maps joint ranges to 0-100%:
-
-| Value | Position |
-|-------|----------|
-| 0% | Joint minimum |
-| 50% | Middle of range |
-| 100% | Joint maximum |
-
-### Setting Joint Positions
+## Moving a Joint
 
 ```python
-from pib3 import Robot, Joint
+from pib3 import Joint, Robot
 
 with Robot(host="172.26.34.149") as robot:
-    # Use Joint enum for IDE tab completion
-    robot.set_joint(Joint.TURN_HEAD, 50.0)           # Center head
-    robot.set_joint(Joint.ELBOW_LEFT, 75.0)          # 75% of range
-    robot.set_joint(Joint.SHOULDER_VERTICAL_LEFT, 0.0)  # Minimum
+    robot.set_joint(Joint.TURN_HEAD, 70)               # percent of the joint's range
+    robot.set_joint(Joint.TURN_HEAD, -30, unit="deg")  # degrees
+    robot.set_joint(Joint.TURN_HEAD, 0.0, unit="rad")  # radians
 ```
 
-!!! tip "IDE Tab Completion"
-    Use `Joint.` to see all available joints with autocomplete in your IDE.
+Type `Joint.` and your editor lists all 26 joints; see [the table](../api/types.md#joint-enum).
 
-### Reading Joint Positions
+Percent is the default unit: 0 is one end of the joint's range, 100 the other, 50 the middle. For the head, 0 is far left and 100 far right. For the fingers, 0 is closed and 100 open. A value outside the range is limited to it.
 
-Joint readings wait up to 5s by default for ROS messages.
+### Slowly, Please
+
+`speed` is given in degrees per second. Without it a joint moves at 150, which looks fast on a real arm. For a first try, slow down the whole program:
 
 ```python
-from pib3 import Robot, Joint
-
-with Robot(host="172.26.34.149") as robot:
-    # Single joint
-    pos = robot.get_joint(Joint.ELBOW_LEFT)
-    print(f"Elbow: {pos:.1f}%")
-
-    # Multiple joints
-    arm = robot.get_joints([Joint.ELBOW_LEFT, Joint.WRIST_LEFT])
-
-    # All joints
-    all_joints = robot.get_joints()
+robot.default_speed = 45                               # for every movement from here on
+robot.set_joint(Joint.ELBOW_LEFT, 70, speed=20)        # only for this one
 ```
+
+### Waiting or Not
+
+`set_joint` waits until the joint has arrived and returns `True`. It returns `False` if the joint does not get there in time.
+
+```python
+if not robot.set_joint(Joint.ELBOW_LEFT, 70):
+    print("The elbow did not arrive.")
+
+robot.set_joint(Joint.ELBOW_LEFT, 50, async_=True)     # only send, then go on
+robot.sleep(0.5)                                       # wait a moment
+```
+
+pib3 computes how long the movement takes at its speed, so you need no `timeout`. Use `async_=True` where the program has to go on meanwhile, for example in a loop that watches the camera. `robot.sleep()` waits like `time.sleep()`, but an emergency stop ends it.
+
+!!! note "What `True` means"
+    pib's servos do not report where they are. `True` says that the servo
+    controller has finished the movement. A blocked joint looks the same.
+
+### Several Joints Together
+
+```python
+robot.set_joints({
+    Joint.SHOULDER_VERTICAL_LEFT: 40,
+    Joint.ELBOW_LEFT: 60,
+    Joint.WRIST_LEFT: 50,
+})
+```
+
+### Back to the Rest Pose
+
+```python
+robot.go_home()                                        # slowly: 10 degrees per second
+```
+
+The arms hang down and the head looks straight ahead afterwards.
 
 ---
 
-## Using Radians or Degrees
+## Reading Positions
 
 ```python
-from pib3 import Robot, Joint
+percent = robot.get_joint(Joint.ELBOW_LEFT)
+degrees = robot.get_joint(Joint.ELBOW_LEFT, unit="deg")
 
-with Robot(host="172.26.34.149") as robot:
-    # Set/get in radians
-    robot.set_joint(Joint.ELBOW_LEFT, 1.25, unit="rad")
-    pos = robot.get_joint(Joint.ELBOW_LEFT, unit="rad")
-
-    # Set/get in degrees
-    robot.set_joint(Joint.ELBOW_LEFT, -30.0, unit="deg")
-    pos = robot.get_joint(Joint.ELBOW_LEFT, unit="deg")
+arm = robot.get_joints("left_arm")                     # a group: {"elbow_left": 50.0, ...}
+some = robot.get_joints([Joint.ELBOW_LEFT, Joint.WRIST_LEFT])
+everything = robot.get_joints()
 ```
+
+The groups are `head`, `left_arm`, `left_hand`, `right_arm` and `right_hand`.
 
 ---
 
-## Setting Multiple Joints
-
-```python
-from pib3 import Robot, Joint
-
-with Robot(host="172.26.34.149") as robot:
-    # Multiple joints at once
-    robot.set_joints({
-        Joint.SHOULDER_VERTICAL_LEFT: 30.0,
-        Joint.ELBOW_LEFT: 60.0,
-        Joint.WRIST_LEFT: 50.0,
-    })
-
-    # Modify current pose
-    current = robot.get_joints()
-    current["elbow_left"] = 75.0
-    robot.set_joints(current)
-```
-
----
-
-## Saving and Restoring Poses
+## Saving and Restoring a Pose
 
 ```python
 import json
 from pib3 import Robot
 
 with Robot(host="172.26.34.149") as robot:
-    # Save current pose
-    pose = robot.get_joints()
-
-    # ... move robot around ...
-
-    # Restore
-    robot.set_joints(pose)
-
-    # Persist to file
-    with open("pose.json", "w") as f:
-        json.dump(pose, f)
-
-# Load from file
-with open("pose.json") as f:
-    robot.set_joints(json.load(f))
+    with open("pose.json", "w", encoding="utf-8") as file:
+        json.dump(robot.get_joints(), file)
 ```
 
----
-
-## Position Verification
-
-`set_joint` / `set_joints` default to `async_=False` with a 2 s timeout, so
-calls block until the joint reaches its target (or times out). Pass
-`async_=True` for fire-and-forget commands.
+Later, in another program:
 
 ```python
-from pib3 import Robot, Joint
+import json
+from pib3 import Robot
 
 with Robot(host="172.26.34.149") as robot:
-    # Default is blocking: waits for completion
-    success = robot.set_joint(
-        Joint.ELBOW_LEFT, 50.0,
-        timeout=2.0,     # Max wait (seconds), default
-        tolerance=2.0,   # Acceptable error (%)
-        speed=30.0,      # Optional: %/s motion speed
-    )
-
-    # Explicit fire-and-forget
-    robot.set_joint(Joint.ELBOW_LEFT, 50.0, async_=True)
-
-    # Wait for multiple joints
-    success = robot.set_joints(
-        {Joint.ELBOW_LEFT: 60.0, Joint.WRIST_LEFT: 50.0},
-        timeout=3.0,
-    )
+    with open("pose.json", encoding="utf-8") as file:
+        robot.set_joints(json.load(file), speed=30)
 ```
-
-!!! note "`speed` on the real robot"
-    On `RealRobotBackend`'s direct-Tinkerforge path, `speed` mutates the
-    servo's shared motion-velocity register for the duration of the call.
-    Concurrent movers on the same servo will see the updated value until
-    the call returns — serialize `speed`-overriding moves per joint.
 
 ---
 
-## Controlling the Hands
-
-`HandPose` presets are applied via `set_joints_pose()`. `set_joints()` is
-strictly dict-only and raises `TypeError` if you pass a `HandPose` directly.
+## Hands
 
 ```python
-from pib3 import Robot, HandPose, LEFT_HAND_JOINTS
+from pib3 import HandPose, LEFT_HAND_JOINTS, Robot
 
 with Robot(host="172.26.34.149") as robot:
-    # Preset poses via set_joints_pose
-    robot.set_joints_pose(HandPose.LEFT_OPEN)     # Open hand
-    robot.set_joints_pose(HandPose.LEFT_CLOSED)   # Close hand
-
-    # Custom grip via set_joints (plain dict)
-    robot.set_joints({j: 50.0 for j in LEFT_HAND_JOINTS})  # 50% closed
+    robot.set_joints_pose(HandPose.LEFT_CLOSED)
+    robot.set_joints_pose(HandPose.LEFT_OPEN)
+    robot.set_joints({joint: 50 for joint in LEFT_HAND_JOINTS})    # half closed
 ```
 
 ---
 
-## Running Trajectories
+## Playing a Trajectory
 
-Execute pre-generated trajectories:
+A trajectory is a list of poses that the arm runs through, for example a drawing (see [Image to Trajectory](image-to-trajectory.md)).
 
 ```python
 from pib3 import Robot, Trajectory
 
+trajectory = Trajectory.from_json("my_drawing.json")
+
+def show(done, total):
+    print(f"\r{done} of {total}", end="")
+
 with Robot(host="172.26.34.149") as robot:
-    # Load trajectory from file
-    trajectory = Trajectory.from_json("my_trajectory.json")
-
-    # Execute with progress callback
-    def on_progress(current, total):
-        print(f"\rProgress: {current}/{total}", end="")
-
-    robot.run_trajectory(
-        trajectory,
-        rate_hz=20.0,  # Playback rate
-        progress_callback=on_progress,
-    )
-    print("\nDone!")
+    finished = robot.run_trajectory(trajectory, rate_hz=20, progress_callback=show)
+    print("\nfinished" if finished else "\nstopped")
 ```
+
+The arm first moves slowly to the first pose and then plays 20 poses per second. Watch a new trajectory in Webots before the real arm plays it.
 
 ---
 
-## Complete Example: Drawing Session
+## Complete Example: Greeting
 
 ```python
-"""
-Complete robot drawing session example.
-"""
 import pib3
-from pib3 import Robot, Trajectory
+from pib3 import Joint, Robot
 
-def main():
-    # Generate trajectory from image
-    print("Generating trajectory...")
-    trajectory = pib3.generate_trajectory("drawing.png")
-    trajectory.to_json("session_trajectory.json")
-    print(f"Generated {len(trajectory)} waypoints")
 
-    # Connect and execute
-    with Robot(host="172.26.34.149") as robot:
-        # Save initial pose
-        initial_pose = robot.get_joints()
-        print("Saved initial pose")
+def greet(robot):
+    robot.set_joint(Joint.TURN_HEAD, 60, async_=True)
+    robot.speak("Hallo, ich bin pib!", block=False)
+    for percent in (70, 40, 70, 50):                    # wave with the forearm
+        robot.set_joint(Joint.ELBOW_LEFT, percent, speed=90)
+    robot.set_joint(Joint.TURN_HEAD, 50)
 
-        # Move to starting position (blocking by default)
-        print("Moving to start position...")
-        robot.set_joints({
-            "shoulder_vertical_left": 50.0,
-            "elbow_left": 50.0,
-        })
 
-        # Execute drawing
-        print("Drawing...")
-        def progress(current, total):
-            if current % 100 == 0:
-                print(f"  {current}/{total} waypoints")
-
-        robot.run_trajectory(
-            trajectory,
-            rate_hz=20.0,
-            progress_callback=progress,
-        )
-
-        print("Drawing complete!")
-
-        # Ask user before restoring
-        input("Press Enter to restore initial pose...")
-        robot.set_joints(initial_pose)
-        print("Restored initial pose")
-
-if __name__ == "__main__":
-    main()
+with Robot(host="172.26.34.149") as robot:
+    robot.default_speed = 60
+    try:
+        greet(robot)
+    except pib3.EmergencyStopError:
+        print("Stopped. Check the robot, then start the program again.")
 ```
 
----
-
-## Available Joints Reference
-
-Use `Joint.` enum values for IDE tab completion. See [Types Reference](../api/types.md) for full list.
-
-| Joint Enum | String | Description |
-|------------|--------|-------------|
-| `Joint.TURN_HEAD` | `turn_head_motor` | Head left/right |
-| `Joint.TILT_HEAD` | `tilt_forward_motor` | Head up/down |
-| `Joint.SHOULDER_VERTICAL_LEFT` | `shoulder_vertical_left` | Shoulder up/down |
-| `Joint.ELBOW_LEFT` | `elbow_left` | Elbow bend |
-| `Joint.WRIST_LEFT` | `wrist_left` | Wrist bend |
-| ... | ... | Right side: replace `LEFT` with `RIGHT` |
+[`examples/basic_joint_control.py`](https://github.com/mamrehn/pib3/blob/main/examples/basic_joint_control.py) shows more movements.
 
 ---
 
 ## Troubleshooting
 
-| Problem | Solution |
+Start with `robot.diagnose()`.
+
+| Problem | What to do |
 |---------|----------|
-| Connection refused | Start rosbridge: `ros2 launch rosbridge_server rosbridge_websocket_launch.xml` |
-| Joints not moving | [Calibrate joint limits](../getting-started/calibration.md) or use `unit="rad"` |
-| Timeout waiting | Increase `timeout` and `tolerance` values |
-| Slow movement | Increase trajectory rate: `rate_hz=30.0` |
+| "Cannot reach the robot" | The message says whether the address, the network or the robot is the reason. A robot that was just switched on needs a few minutes |
+| No joint moves | Switch on "Motor current" in Cerebra. Keep clear: pib moves into its start pose then |
+| One joint does not move | Is it switched on in Cerebra's motor settings? |
+| A joint moves the wrong way or stops too early | Check "invert" and the range of this motor in Cerebra; pib3 uses the same settings |
+| 0 and 100 percent are not where you expect them | [Calibrate](../getting-started/calibration.md) this joint |
+| `EmergencyStopError` | The emergency stop was triggered. Check the robot and start the program again, or call `robot.resume()` |
 
 ---
 
 ## Next Steps
 
-- [Webots Simulation](../api/backends/webots.md) - Test in simulation
-- [Calibration Guide](../getting-started/calibration.md) - Calibrate joint limits
-- [API Reference: RealRobotBackend](../api/backends/robot.md) - Full API documentation
+- [Camera, AI & IMU](camera-ai-imu.md) - React to what pib sees
+- [Low-Latency Motor Control](low-latency-mode.md) - How commands reach the motors
+- [Real Robot](../api/backends/robot.md) - All functions

@@ -1,66 +1,43 @@
-"""Webots drawing controller - Draw an image using the PIB robot.
+#!/usr/bin/env python3
+"""Watch pib draw a picture in Webots, before the real arm does it.
 
-This controller is designed to run inside Webots simulation.
-Copy this file to your Webots controller directory.
+Run it as a WEBOTS CONTROLLER (Webots starts the file; `python this.py` will
+not work):
+    1. copy to  controllers/webots_drawing_controller/webots_drawing_controller.py
+    2. put a picture next to it, named drawing.png (dark lines on white)
+    3. set the pib robot's `controller` field to "webots_drawing_controller"
+    4. press Play
 
-Usage:
-    1. Copy to your Webots project's controllers folder
-    2. Set this as the controller for your PIB robot in Webots
-    3. Run the simulation
-
-Requirements:
-    pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
+The arm trajectory is saved as drawing.json. The real robot plays the same
+file: `python trajectory_playback.py drawing.json --play`.
 """
 
+from pathlib import Path
+
 import pib3
-from pib3 import PaperConfig, TrajectoryConfig, IKConfig, Joint
+from pib3 import PaperConfig, TrajectoryConfig
 
-print(f"pib3 version: {pib3.__version__}")
+PICTURE = Path(__file__).with_name("drawing.png")
 
-# Image to draw
-img_path = "/home/amr/repositories/b3_pib_inverse_kinematic_pip_package/examples/Icon_IT_hover.png"
+# pib3 puts the sheet of paper where the arm reaches it. To draw on a real
+# table, give the sheet's place as well: start_x, center_y and height_z.
+CONFIG = TrajectoryConfig(paper=PaperConfig(size=0.12, drawing_scale=0.85))
 
-# Paper configuration
-paper = PaperConfig(
-    size=0.20,           # 20cm x 20cm drawing area
-    height_z=0.65,       # 65cm table height
-    drawing_scale=0.85,  # Scale drawing to 85% of paper
-)
-print(f"Paper config: {paper}")
 
-with pib3.Webots() as robot:
-    # Move arm to neutral starting position (0 radians for all joints)
-    print("Moving to start position...")
-    robot.go_home()
+def main():
+    with pib3.Webots() as sim:
+        print(f"Computing the arm trajectory for {PICTURE.name} (takes a moment) ...")
+        trajectory = pib3.generate_trajectory(PICTURE, config=CONFIG)
+        trajectory.to_json(PICTURE.with_suffix(".json"))
+        print(trajectory)
+        print("sheet of paper (m):", trajectory.metadata["paper_config"])
 
-    # Set hand to index finger pointing pose for drawing
-    # 0% = bent/closed, 100% = stretched/open
-    print("Setting hand pose for drawing...")
-    robot.set_joints({
-        Joint.THUMB_LEFT_OPPOSITION: 0.0,
-        Joint.THUMB_LEFT_STRETCH: 0.0,
-        Joint.INDEX_LEFT: 100.0,         # Index extended (pointing)
-        Joint.MIDDLE_LEFT: 0.0,          # Others closed
-        Joint.RING_LEFT: 0.0,
-        Joint.PINKY_LEFT: 0.0,
-    }, async_=False)
+        # The trajectory holds the hand's pose as well. run_trajectory moves
+        # slowly to the start and then draws; Space in the 3D view stops it.
+        if sim.run_trajectory(trajectory, rate_hz=30):
+            print("Done.")
+        sim.go_home()
 
-    # Generate trajectory from image
-    print("Computing trajectory from image...")
-    trajectory = pib3.generate_trajectory(
-        img_path,
-        config=TrajectoryConfig(
-            ik=IKConfig(grip_style="index_finger"),
-            paper=paper,
-        ),
-    )
-    print(f"Trajectory computed: {len(trajectory)} waypoints")
 
-    # Save trajectory for inspection
-    trajectory.to_json("output.json")
-    print("Trajectory saved to output.json")
-
-    # Execute the drawing trajectory
-    print("Drawing...")
-    robot.run_trajectory(trajectory)
-    print("Done!")
+if __name__ == "__main__":
+    main()

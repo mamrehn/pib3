@@ -9,16 +9,18 @@ Install as any other controller (directory name must equal the file name):
     controllers/my_controller/my_controller.py
 then set the pib robot's `controller` field to "my_controller".
 
-If pib3 is not on the path, drop a runtime.ini next to this file:
+Webots starts it with its own "Python command" (Preferences > General). If
+that is not the Python which has pib3, put a runtime.ini next to this file:
 
-    [environment variables with paths]
-    PYTHONPATH = /path/to/pib3/repo:/path/to/venv/lib/python3.X/site-packages
+    [python]
+    COMMAND = /path/to/venv/bin/python
+
+On Linux and macOS the first line of this file wins over both: delete it then.
 """
 
 import pib3
-from pib3 import Joint
 
-STATION_MODEL = "recognition"     # or AIModel.YOLO26N with pib3[sim] installed
+STATION_MODEL = "recognition"     # or pib3.AIModel.YOLO26S with pib3[sim] installed
 
 
 def main():
@@ -30,11 +32,9 @@ def main():
         sim.camera.show_on_display()      # live panel in the 3D view
         sim.go_home()
 
-        # The camera is enabled by the first get_frame(), and Webots needs one
-        # step after enabling before an image exists — so the first call
-        # returns None. Wait for a real frame rather than assuming one.
-        while sim.camera.get_frame() is None and sim.step():
-            pass
+        # Webots needs a step after switching the camera on; new=True waits
+        # until the first image is there.
+        sim.camera.get_frame(new=True)
 
         frame_no = 0
 
@@ -57,13 +57,15 @@ def main():
             # --- your commands go here ------------------------------------
             # async_=True in a loop: the blocking form waits for the joint to
             # arrive and stalls the simulation, so no new frame would appear.
-            if objects:
+            if objects and frame_no % 30 == 0:      # about once per second
                 biggest = max(objects, key=lambda d: d.bbox.area)
-                print(f"[{frame_no}] {biggest.label} at {biggest.bbox.center}", end="\r")
+                x, y = biggest.bbox.center          # 0..1 across the image
+                print(f"[{frame_no}] {biggest.label} at x={x:.2f}, y={y:.2f}")
 
             # Anything from the pib3 API works here, exactly as on the real
             # robot — set_joint, set_joints, set_joints_pose, run_trajectory:
             #
+            #   from pib3 import HandPose, Joint
             #   sim.set_joint(Joint.ELBOW_LEFT, 60.0, async_=True)
             #   sim.set_joints({Joint.TURN_HEAD: 50.0}, async_=True)
             #   sim.set_joints_pose(HandPose.LEFT_OPEN, async_=True)

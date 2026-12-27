@@ -58,13 +58,13 @@ Normalized 2D coordinates after image processing.
 
 ```python
 # Sketch coordinates (normalized)
-from pib3 import Stroke, Point
+from pib3 import Stroke
 
 stroke = Stroke([
-    Point(0.0, 0.0),   # Top-left
-    Point(1.0, 0.0),   # Top-right
-    Point(1.0, 1.0),   # Bottom-right
-    Point(0.0, 1.0),   # Bottom-left
+    [0.0, 0.0],   # Top-left
+    [1.0, 0.0],   # Top-right
+    [1.0, 1.0],   # Bottom-right
+    [0.0, 1.0],   # Bottom-left
 ])
 ```
 

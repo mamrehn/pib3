@@ -174,7 +174,8 @@ usage: calibrate_joints.py [-h] [--host HOST] [--port PORT]
                            [--all] [--list]
 
 Options:
-  --host HOST           Robot IP address (default: 172.26.34.149)
+  --host HOST           Robot IP address (default: the environment variable
+                        PIB3_HOST, or 172.26.34.149)
   --port PORT           Rosbridge port (default: 9090)
   --joints JOINTS       Specific joints to calibrate
   --group GROUP         Calibrate a joint group
@@ -296,7 +297,6 @@ with Robot(host="172.26.34.149") as robot:
     robot.set_joint(Joint.ELBOW_LEFT, 1.25, unit="rad")
     pos_rad = robot.get_joint(Joint.ELBOW_LEFT, unit="rad")
 ```
-```
 
 ---
 
@@ -307,17 +307,15 @@ with Robot(host="172.26.34.149") as robot:
     - Verify the joint name is correct (use `--list`)
     - Ensure rosbridge is running on the robot
 
-!!! warning "Values seem swapped"
-    The tool automatically swaps min/max if you enter them in the wrong order. If positions still seem wrong, recalibrate that joint.
+!!! warning "A joint moves the wrong way"
+    The tool keeps the two values as you recorded them: 0 percent is the first
+    one, 100 percent the second. If you recorded them in the wrong order,
+    calibrate that joint again.
 
-!!! warning "Robot not reachable"
-    **Error:** `Error connecting to robot: Failed to connect to ROS`
-
-    **Solution:**
-
-    - Check robot IP address
-    - Verify rosbridge is running: `ros2 launch rosbridge_server rosbridge_websocket_launch.xml`
-    - Check network connectivity: `ping YOUR_ROBOT_IP`
+!!! warning "Cannot reach the robot"
+    The message says whether the address, the network or the robot is the
+    reason. A robot that was just switched on needs a few minutes until
+    rosbridge answers.
 
 ---
 

@@ -144,7 +144,8 @@ Space is the key here, the same key that works on the robot.
 
 ## The teacher's remote stop
 
-From any laptop on the robot's network:
+From any laptop on the robot's network (without `--host` it stops the robot
+that the environment variable `PIB3_HOST` names):
 
 ```bash
 pib3-estop --host 192.168.0.11                    # stop now
@@ -165,8 +166,10 @@ again. Students continue with `robot.resume()` or by restarting.
   passes `speed=`. For a first run on the real robot, slow the whole program
   down with one line: `robot.default_speed = 45`. `speed=0` is rejected; to
   the servo bricklet it would mean "no limit".
-- **Homing.** `go_home()` moves at 10 deg/s, because the arms hang loose at
-  power-on and nobody knows the start pose.
+- **Homing.** `go_home()` moves to the robot's own rest pose
+  (`Startup/Resting` in Cerebra), the one pib takes when its motor current is
+  switched on. It moves at 10 deg/s, because nobody knows where loosely
+  hanging arms start.
 - **Joint limits.** Targets outside a joint's range are clamped to the limit
   (with a one-time hint) instead of driving the servo into its mechanical
   stop. The robot's own motor settings from Cerebra (invert flags and

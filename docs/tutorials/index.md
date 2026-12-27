@@ -10,23 +10,21 @@ Learn how to convert images to robot drawing trajectories. Covers image processi
 
 ### [Controlling the Robot](controlling-robot.md)
 
-Master the joint control API. Learn percentage-based control, pose saving/restoring, and verification.
+Move joints in percent or degrees, fast and slowly, save poses, and use the hands.
 
 ### [Camera, AI Detection, and IMU](camera-ai-imu.md)
 
-Access OAK-D Lite camera streaming, AI object detection, and IMU sensor data. Includes on-demand activation patterns.
+Fetch images, recognize things, people and hands, turn the head toward them, and read the motion sensor.
 
 ### [Audio System](../api/audio.md)
 
 Play audio files, record from microphones, and use text-to-speech on the robot. Supports local and robot audio devices.
 
-Use browser-based 3D visualization. Run trajectories, use interactive mode, and add visual elements.
-
 ## Advanced Tutorials
 
 ### [Low-Latency Motor Control](low-latency-mode.md)
 
-Bypass ROS for direct Tinkerforge motor control with ~5-20ms latency. Essential for real-time applications like hand tracking and teleoperation.
+How motor commands reach the servos, and what that means for fast reactions such as hand tracking.
 
 ### [Working with Sketches](working-with-sketches.md)
 

@@ -61,7 +61,8 @@ python -c "import pib3; print(f'pib3 {pib3.__version__}')"
 ```
 
 !!! tip "PowerShell Script Error?"
-    Run as Administrator: `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`
+    `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser` allows
+    your own scripts. It needs no administrator.
 
 ---
 

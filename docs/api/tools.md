@@ -13,9 +13,30 @@ pib3-estop --host 192.168.0.11               # or: python -m pib3.tools.estop ..
 pib3-estop --host pib-01 --host pib-02       # several robots
 pib3-estop --host pib-01 --window            # a STOP button for these robots
 pib3-estop --host pib-01 --relax             # servos off - arms drop!
+pib3-estop                                   # the robot in PIB3_HOST
 ```
 
 See [Safety & Emergency Stop](../getting-started/safety.md).
+
+## What is wrong with my robot?
+
+Checks a robot without a program: the connection, the motors and their power,
+the emergency stop, the camera, the AI models and the microphone. It moves
+nothing, and says what to do about each problem.
+
+```bash
+pib3-diagnose --host 172.26.34.149           # or: python -m pib3.tools.diagnose ...
+```
+
+In a program, `robot.diagnose()` prints the same report.
+
+## Topics of the robot
+
+Lists the ROS topics the robot offers, with their types; `--filter` picks some.
+
+```bash
+python -m pib3.tools.list_topics --host 172.26.34.149 --filter camera
+```
 
 ## Proto to URDF Converter
 

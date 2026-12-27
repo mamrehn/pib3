@@ -1,288 +1,181 @@
 # AI and Camera Subsystems
 
-Simplified, high-level APIs for accessing AI inference and camera streaming on the PIB robot.
-
-## Overview
-
-The subsystem APIs (`robot.ai` and `robot.camera`) provide a simpler alternative to manual subscription management. They automatically handle subscription lifecycle and provide typed results.
-
-| Approach | When to Use |
-|----------|-------------|
-| **Subsystem API** (`robot.ai`, `robot.camera`) | Most use cases—simple, auto-managed |
-| **Raw subscriptions** (`subscribe_ai_detections(model, callback)`) | Custom buffering, multiple callbacks, advanced scenarios |
+`robot.camera` fetches images, `robot.ai` runs AI models on them. Both work the
+same on the real robot and in Webots (`sim.camera`, `sim.ai`).
 
 ```python
-from pib3 import Robot, AIModel
+from pib3 import AIModel, Robot
 
 with Robot(host="172.26.34.149") as robot:
-    # Subsystem API - simple and direct
-    robot.ai.set_model(AIModel.HAND)
-    for hand in robot.ai.get_hand_landmarks():
-        print(f"{hand.handedness}: index={hand.finger_angles.index:.0f}°")
+    robot.camera.get_frame().save("what_pib_sees.jpg")
+
+    robot.ai.set_model(AIModel.YOLO26S)
+    while robot.sleep(0.05):                       # until Ctrl+C or a stop
+        for thing in robot.ai.get_detections(latest_only=True):
+            print(f"{thing.label}: {thing.confidence:.0%} at {thing.bbox.center}")
 ```
 
 ---
 
 ## AISubsystem (`robot.ai`)
 
-Run AI models on the OAK-D Lite and read their results as typed objects.
+Runs AI models on the robot's camera and returns their results as Python objects.
 
-The camera runs the models of the robot's **model store** (pib-backend). A client asks for a model with `/start_model` and names itself as an *owner*; the model runs as long as any owner holds it. That is why a script, cerebra and a neighbouring group do not switch each other's models away. `robot.ai` starts and stops models under this client's owner name (`pib3-<user>@<computer>`, or `Robot(ai_owner="group-3")`) and keeps one receiver per model.
+!!! warning "`latest_only=True` in loops"
+    Without it the getters return the results of **every** image since the
+    camera started, up to 100: one person appears a hundred times, and a loop that
+    takes the first one acts on the oldest image. pib3 says so once.
 
-!!! note "Starting or stopping a model restarts the camera pipeline"
-    Video and the IMU pause for a few seconds, unless another owner already runs the model. Depth is gone while any model runs (see [Depth](#depth)).
+::: pib3.backends.camera.AISubsystem.set_model
+    options:
+      heading_level: 3
+      show_source: false
 
-### Quick Start
+::: pib3.backends.camera.AISubsystem.get_detections
+    options:
+      heading_level: 3
+      show_source: false
 
-```python
-from pib3 import Robot, AIModel
+::: pib3.backends.camera.AISubsystem.get_hand_landmarks
+    options:
+      heading_level: 3
+      show_source: false
 
-with Robot(host="172.26.34.149") as robot:
-    # Run a model (returns when the robot reports it running)
-    robot.ai.set_model(AIModel.YOLO26S)
+::: pib3.backends.camera.AISubsystem.get_poses
+    options:
+      heading_level: 3
+      show_source: false
 
-    # Get detections (waits automatically for results)
-    for det in robot.ai.get_detections(latest_only=True):
-        print(f"{det.label}: {det.confidence:.0%} at {det.bbox}")
+::: pib3.backends.camera.AISubsystem.start_model
+    options:
+      heading_level: 3
+      show_source: false
 
-    # Check performance
-    print(f"FPS: {robot.ai.fps:.1f}")
-```
+::: pib3.backends.camera.AISubsystem.stop_model
+    options:
+      heading_level: 3
+      show_source: false
 
-### Methods
+::: pib3.backends.camera.AISubsystem.stop
+    options:
+      heading_level: 3
+      show_source: false
 
-#### `set_model()`
+::: pib3.backends.camera.AISubsystem.available_models
+    options:
+      heading_level: 3
+      show_source: false
 
-Run one model and none of the others this client started.
+::: pib3.backends.camera.AISubsystem.model
+    options:
+      heading_level: 3
+      show_source: false
 
-```python
-def set_model(
-    model: Union[AIModel, str],
-    timeout: float = 90.0
-) -> bool
-```
+::: pib3.backends.camera.AISubsystem.models
+    options:
+      heading_level: 3
+      show_source: false
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `model` | `AIModel` or `str` | *required* | Model to run (enum, or any model id the robot lists) |
-| `timeout` | `float` | `90.0` | Max seconds for each answer of the robot; rosbridge is asked to wait as long |
+::: pib3.backends.camera.AISubsystem.fps
+    options:
+      heading_level: 3
+      show_source: false
 
-**Returns:** `True` if the robot reports the model running; `False` if it refused. The reason is logged together with the models the robot offers.
+::: pib3.backends.camera.AISubsystem.avg_latency_ms
+    options:
+      heading_level: 3
+      show_source: false
 
-`set_model` stops the models this client started earlier, then starts the new one. Each start and stop rebuilds the camera pipeline and takes a few seconds, except when another owner already runs that model. A model that is already running costs nothing.
+::: pib3.backends.camera.AISubsystem.clear
+    options:
+      heading_level: 3
+      show_source: false
 
-```python
-from pib3 import AIModel
+### Several models at once
 
-robot.ai.set_model(AIModel.HAND)
-robot.ai.set_model(AIModel.YOLO26S)       # stops the hand model first
-robot.ai.set_model("yolov6n_coco_640x640")  # any id from get_available_ai_models()
-```
-
-#### `start_model()` / `stop_model()`
-
-Run several models at once. The camera has 16 processing cores; each model uses a fixed number (`AIModelInfo.shaves`, 4 for the YOLO models, 9 for the hand chain), so two or three models fit together.
+The camera has 16 processing cores. Each model takes a fixed number of them (see
+the [table](#aimodel-enum)), so two or three models fit together:
 
 ```python
 robot.ai.start_model(AIModel.YOLO26S)
-robot.ai.start_model(AIModel.HAND)      # both run; HAND is now the current model
+robot.ai.start_model(AIModel.HAND)               # both run; HAND is the current one
 
-dets = robot.ai.get_detections(latest_only=True, model=AIModel.YOLO26S)
-hands = robot.ai.get_hand_landmarks(latest_only=True)   # the current model
-
-robot.ai.stop_model(AIModel.HAND)
+things = robot.ai.get_detections(latest_only=True, model=AIModel.YOLO26S)
+hands = robot.ai.get_hand_landmarks(latest_only=True)       # the current model
 ```
 
-`stop_model()` only releases *this client's* hold; the model keeps running while another owner holds it.
+### Who runs which model
 
----
+A program asks the robot for a model and names itself as its *owner*
+(`pib3-<user>@<computer>-<machine>`, or `Robot(ai_owner="group-3")`). The model
+runs as long as any owner wants it. That is why a script, Cerebra and the group
+next to you do not switch each other's models off.
 
-#### `get_detections()`
-
-Get every box a model reports (objects, but also the persons of a pose model, hands, faces, QR codes).
-
-```python
-def get_detections(timeout: float = 5.0, latest_only: bool = False, model=None) -> List[Detection]
-```
-
-Waits automatically for results if buffer is empty. Raises `RuntimeError` if no model has been started.
-
-```python
-robot.ai.set_model(AIModel.YOLO26S)
-for det in robot.ai.get_detections(latest_only=True):
-    print(f"Found {det.label} ({det.confidence:.0%})")
-    print(f"  BBox: {det.bbox.center}")
-```
-
-Models of the face family attach more to `det.keypoints` and `det.scalars`:
-
-```python
-robot.ai.set_model(AIModel.HEAD_POSE)
-for det in robot.ai.get_detections(latest_only=True):
-    print(det.scalars)        # {"yaw": -12.0, "pitch": 3.5, "roll": 0.8}
-```
-
----
-
-#### `get_hand_landmarks()`
-
-Get hand tracking results with finger angles.
-
-```python
-def get_hand_landmarks(timeout: float = 5.0, latest_only: bool = False, model=None) -> List[HandLandmarks]
-```
-
-```python
-robot.ai.set_model(AIModel.HAND)
-for hand in robot.ai.get_hand_landmarks(latest_only=True):
-    print(f"{hand.handedness}: index={hand.finger_angles.index:.0f}°")
-
-    # Convert to servo values for robot hand control
-    servos = hand.finger_angles.to_servo_values()
-    robot.set_joints({
-        "index_left_stretch": servos["index"],
-        "middle_left_stretch": servos["middle"],
-    })
-```
-
-The list is empty while no hand is in view. Finger angles are measured in pixel space, so the 16:9 frame does not skew them.
-
----
-
-#### `get_poses()`
-
-Get body pose estimation results.
-
-```python
-def get_poses(timeout: float = 5.0, latest_only: bool = False, model=None) -> List[PoseKeypoints]
-```
-
-```python
-robot.ai.set_model(AIModel.POSE_YOLO)
-for pose in robot.ai.get_poses(latest_only=True):
-    if pose.nose:
-        print(f"Nose at: ({pose.nose.x:.2f}, {pose.nose.y:.2f})")
-```
-
----
-
-### Properties
-
-| Property | Type | Description |
-|----------|------|-------------|
-| `model` | `Optional[str]` | Id of the current model: the one the getters read by default |
-| `models` | `Tuple[str, ...]` | Ids of all models this client started |
-| `fps` | `float` | Results per second of the current model |
-| `avg_latency_ms` | `float` | Average age of a result on arrival, in milliseconds |
-
-`avg_latency_ms` compares the robot's timestamp with this computer's clock, so it includes the network and is only meaningful when both clocks are synchronised (NTP). Implausible values are ignored. In the simulation it is the inference time.
-
-### Other Methods
-
-| Method | Description |
-|--------|-------------|
-| `available_models()` | The models the robot offers, as `AIModelInfo` (`available`, `active`, `shaves`, `task`, ...) |
-| `clear()` | Clear buffered results |
-| `stop()` | Release every model this client started and unsubscribe (also runs on disconnect) |
+!!! note "Starting or stopping a model takes a few seconds"
+    The camera builds its pipeline anew. Images and motion sensor pause, unless
+    another owner already runs the model. While any model runs the camera
+    measures no distances (see [Depth](#depth)).
 
 ---
 
 ## CameraSubsystem (`robot.camera`)
 
-Access raw camera frames from the OAK-D Lite with automatic subscription management.
+Fetches images. pib3 subscribes to the camera with the first call and
+unsubscribes at the end.
 
-### Quick Start
+::: pib3.backends.camera.CameraSubsystem.get_frame
+    options:
+      heading_level: 3
+      show_source: false
 
-```python
-from pib3 import Robot
+::: pib3.backends.camera.CameraSubsystem.frames
+    options:
+      heading_level: 3
+      show_source: false
 
-with Robot(host="172.26.34.149") as robot:
-    # Get latest frame
-    frame = robot.camera.get_frame()
-    if frame:
-        print(f"Frame {frame.frame_id}, {len(frame.jpeg_bytes)} bytes")
-        
-        # Decode to numpy (requires OpenCV)
-        img = frame.to_numpy()
-```
+::: pib3.backends.camera.CameraSubsystem.get_frames
+    options:
+      heading_level: 3
+      show_source: false
 
-### Methods
+::: pib3.backends.camera.CameraSubsystem.frame_count
+    options:
+      heading_level: 3
+      show_source: false
 
-#### `get_frame()`
+::: pib3.backends.camera.CameraSubsystem.configure
+    options:
+      heading_level: 3
+      show_source: false
 
-Get the latest camera frame.
+::: pib3.backends.camera.CameraSubsystem.stop
+    options:
+      heading_level: 3
+      show_source: false
 
-```python
-def get_frame(timeout: float = 5.0) -> Optional[CameraFrame]
-```
-
-```python
-frame = robot.camera.get_frame()
-if frame:
-    # Save JPEG directly
-    with open("capture.jpg", "wb") as f:
-        f.write(frame.jpeg_bytes)
-    
-    # Or decode to numpy for processing
-    img = frame.to_numpy()  # Requires OpenCV
-```
-
----
-
-#### `get_frames()`
-
-Get all buffered frames and clear the buffer.
-
-```python
-def get_frames() -> List[CameraFrame]
-```
-
----
-
-#### `configure()`
-
-Configure camera settings.
-
-```python
-def configure(
-    fps: Optional[int] = None,
-    quality: Optional[int] = None,
-    resolution: Optional[tuple] = None,
-) -> None
-```
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `fps` | `int` | Frames per second (e.g., 30) |
-| `quality` | `int` | JPEG quality 1-100 (e.g., 80) |
-| `resolution` | `tuple` | (width, height) e.g., (1280, 720) |
-
-```python
-robot.camera.configure(fps=10, quality=80, resolution=(1280, 720))
-```
-
-!!! warning "Keep the frame 16:9"
-    The camera publishes 1280×720 by default. AI models read the same frame, and the camera refuses to feed them one of another aspect, so use 16:9 sizes such as 1280×720 or 640×360. Changing the resolution restarts the camera pipeline; quality and frame rate do not.
-
----
-
-### Properties
-
-| Property | Type | Description |
-|----------|------|-------------|
-| `frame_count` | `int` | Total number of frames received |
-
-### Other Methods
-
-| Method | Description |
-|--------|-------------|
-| `stop()` | Stop camera streaming (unsubscribe) |
+!!! warning "Keep the image 16:9"
+    The camera sends 1280×720 by default. The AI models read the same image, and
+    the camera refuses to feed them one of another shape, so use sizes such as
+    1280×720 or 640×360. A new size restarts the camera's pipeline; quality and
+    frame rate do not.
 
 ### Depth
 
-`robot.camera.get_depth_frame()` and `get_distance_at_px()` read the camera's stereo depth. Depth is the camera's resting state: it runs while **no AI model runs** and is gone while one does, because the stereo pair and a model share the camera's cores. After `robot.ai.stop()` it returns within a few seconds. So a script cannot look up the distance of a detected object while the detector runs; measure first, or stop the model.
+The camera compares its two outer black-and-white lenses to measure distances
+(about 0.8 m to 12 m). It does so while **no AI model runs**, because both
+together are too much for its processor. After `robot.ai.stop()` distances are
+back within a few seconds. A program therefore cannot ask for the distance of an
+object while the detector runs; measure first, or stop the model.
 
-The OAK-D Lite has no time-of-flight sensor; depth comes from comparing the two black-and-white cameras (about 0.8 m to 12 m).
+::: pib3.backends.camera.CameraSubsystem.get_depth_frame
+    options:
+      heading_level: 4
+      show_source: false
+
+::: pib3.backends.camera.CameraSubsystem.get_distance_at_px
+    options:
+      heading_level: 4
+      show_source: false
 
 ---
 
@@ -359,192 +252,118 @@ The robot never had segmentation, gaze, line or person-only models in this store
 
 ## Type Reference
 
-### Detection
+Positions are **normalized**: 0 to 1 across the width and the height of the
+image, whatever its size. `to_pixels(width, height)` converts them.
 
-One box a model reports.
-
-```python
-@dataclass
-class Detection:
-    label_id: int                     # COCO class id, or -1 for labels outside COCO
-    confidence: float                 # 0.0 to 1.0
-    bbox: BoundingBox                 # normalized coordinates
-    label: str                        # class name, e.g. "person", "hand"
-    mask_rle: Optional[Dict]          # RLE mask (simulation only)
-    keypoints: List[Keypoint]         # named landmarks, in normalized coordinates
-    scalars: Dict[str, float]         # named values: yaw, pitch, handedness, ...
-```
-
-The robot sends pixel coordinates together with the frame size (`DetectionArray`); pib3 normalizes them, so `bbox` and `keypoints` are in [0, 1] whatever the camera's resolution.
-
-**Properties:**
+::: pib3.backends.camera.Detection
+    options:
+      heading_level: 3
+      show_source: false
 
 ```python
-det.label          # "person"
-det.confidence     # 0.92
-det.bbox.center    # (0.5, 0.3) - center point
-det.bbox.width     # 0.2
-det.bbox.height    # 0.4
-det.bbox.to_pixels(640, 480)  # (x1, y1, x2, y2) in pixels
-det.keypoints[0].name         # "nose" (pose and face models)
-det.scalars["yaw"]            # head pose, in degrees
+thing.label                     # "person"
+thing.confidence                # 0.92
+thing.bbox.center               # (0.5, 0.3)
+thing.bbox.to_pixels(640, 480)  # (x1, y1, x2, y2)
+thing.scalars["yaw"]            # head pose model: degrees
 ```
+
+::: pib3.backends.camera.BoundingBox
+    options:
+      heading_level: 3
+      show_source: false
+
+::: pib3.backends.camera.HandLandmarks
+    options:
+      heading_level: 3
+      show_source: false
+      members: [get_keypoint, wrist_position]
+
+::: pib3.backends.camera.FingerAngles
+    options:
+      heading_level: 3
+      show_source: false
+
+```python
+percent = hand.finger_angles.to_servo_values()     # {"index": 75.0, "middle": 80.0, ...}
+robot.set_joint("index_left_stretch", percent["index"], async_=True)
+```
+
+::: pib3.backends.camera.PoseKeypoints
+    options:
+      heading_level: 3
+      show_source: false
+      members: [get_keypoint]
+
+::: pib3.backends.camera.Keypoint
+    options:
+      heading_level: 3
+      show_source: false
+
+::: pib3.backends.camera.CameraFrame
+    options:
+      heading_level: 3
+      show_source: false
+      members: [to_numpy, save, to_jpeg, age, timestamp]
+
+::: pib3.backends.camera.AIModelInfo
+    options:
+      heading_level: 3
+      show_source: false
+      members: false
 
 ---
 
-### HandLandmarks
+## Without the subsystems
 
-Hand tracking result with 21 landmarks and calculated finger angles.
+For a program with callbacks of its own the robot has
+[`subscribe_ai_detections()`](backends/robot.md#ai-detection) and
+[`subscribe_camera_image()`](backends/robot.md#camera). These two collect what
+such a subscription delivers and hand it out with the same getters:
 
-```python
-@dataclass
-class HandLandmarks:
-    landmarks: np.ndarray          # Shape (21, 2) normalized coordinates
-    keypoints: List[Keypoint]      # 21 named Keypoint objects
-    handedness: Handedness         # LEFT, RIGHT, or UNKNOWN
-    confidence: float              # Landmark score of the hand
-    finger_angles: FingerAngles    # Calculated finger bend angles
-    aspect_ratio: float            # Frame width / height the landmarks come from
-```
+::: pib3.backends.camera.AIDetectionReceiver
+    options:
+      heading_level: 3
+      show_source: false
+      members: false
 
-`handedness` is the model's probability of "right" (above 0.5) as MediaPipe labels it, from the camera's point of view.
-
-**Properties:**
-
-```python
-hand.handedness           # Handedness.LEFT
-hand.wrist_position       # (x, y) tuple
-hand.finger_angles.index  # Index finger bend angle in degrees
-```
-
----
-
-### FingerAngles
-
-Finger bend angles calculated from hand landmarks.
-
-```python
-@dataclass
-class FingerAngles:
-    thumb_bend: float       # Thumb flexion angle
-    thumb_rotation: float   # Thumb rotation relative to palm
-    index: float            # Index finger bend angle (0° = straight, 90° = bent)
-    middle: float           # Middle finger bend angle
-    ring: float             # Ring finger bend angle
-    pinky: float            # Pinky finger bend angle
-```
-
-**Methods:**
-
-```python
-# Convert to list
-angles = finger_angles.to_list()  # [thumb_bend, thumb_rot, index, middle, ring, pinky]
-
-# Convert to servo percentages (for robot hand control)
-servos = finger_angles.to_servo_values()  # {"index": 75.0, "middle": 80.0, ...}
-
-# Use directly with robot
-robot.set_joints({
-    "index_left_stretch": servos["index"],
-    "middle_left_stretch": servos["middle"],
-})
-```
-
----
-
-### PoseKeypoints
-
-Body pose estimation with 17 COCO keypoints.
-
-```python
-@dataclass
-class PoseKeypoints:
-    keypoints: List[Keypoint]       # 17 keypoints, in COCO order
-    confidence: float               # Confidence of the person detection
-    bbox: Optional[BoundingBox]     # Bounding box around person
-```
-
-**Convenience properties:**
-
-```python
-pose.nose             # Keypoint or None
-pose.left_shoulder    # Keypoint or None
-pose.right_shoulder   # Keypoint or None
-pose.get_keypoint(5)  # Get by COCO index (0-16)
-```
-
----
-
-### CameraFrame
-
-Single camera frame with metadata.
-
-```python
-@dataclass
-class CameraFrame:
-    jpeg_bytes: bytes       # Raw JPEG image data
-    frame_id: int           # Sequential frame number
-    timestamp_ns: int       # Timestamp in nanoseconds
-```
-
-**Properties and Methods:**
-
-```python
-frame.timestamp        # Timestamp as float seconds
-frame.to_numpy()       # Decode to BGR numpy array (requires OpenCV)
-```
+::: pib3.backends.camera.CameraFrameReceiver
+    options:
+      heading_level: 3
+      show_source: false
+      members: false
 
 ---
 
 ## Complete Example
 
-Hand tracking with robot hand mirroring:
+pib imitates your fingers:
 
 ```python
-from pib3 import Robot, AIModel
-import time
+from pib3 import AIModel, Robot
+
+FINGERS = ("index", "middle", "ring", "pinky")
 
 with Robot(host="172.26.34.149") as robot:
-    # Enable hand tracking
     if not robot.ai.set_model(AIModel.HAND):
-        print("Failed to set model")
-        exit(1)
-    
-    print("Tracking hands... (Ctrl+C to stop)")
-    
-    try:
-        while True:
-            # Newest frame only (waits automatically)
-            hands = robot.ai.get_hand_landmarks(timeout=1.0, latest_only=True)
-            
-            for hand in hands:
-                print(f"\n{hand.handedness}:")
-                print(f"  Index: {hand.finger_angles.index:.0f}°")
-                print(f"  Middle: {hand.finger_angles.middle:.0f}°")
-                
-                # Mirror to robot hand
-                servos = hand.finger_angles.to_servo_values()
-                if hand.handedness.value == "left":
-                    robot.set_joints({
-                        "index_left_stretch": servos["index"],
-                        "middle_left_stretch": servos["middle"],
-                        "ring_left_stretch": servos["ring"],
-                        "pinky_left_stretch": servos["pinky"],
-                    })
-            
-            # Show stats
-            print(f"FPS: {robot.ai.fps:.1f}")
-            
-    except KeyboardInterrupt:
-        print("\nStopping...")
-    finally:
-        robot.ai.stop()   # release the model; depth comes back
+        raise SystemExit("This robot cannot run the hand model.")
+
+    while robot.sleep(0.05):                       # until Ctrl+C or a stop
+        for hand in robot.ai.get_hand_landmarks(timeout=1.0, latest_only=True):
+            side = hand.handedness.value           # "left", "right" or "unknown"
+            if side == "unknown":
+                continue
+            percent = hand.finger_angles.to_servo_values()
+            robot.set_joints(
+                {f"{finger}_{side}_stretch": percent[finger] for finger in FINGERS},
+                async_=True,
+            )
 ```
 
 ---
 
 ## See Also
 
-- [Camera, AI, and IMU Tutorial](../tutorials/camera-ai-imu.md) - Step-by-step guide
-- [RealRobotBackend](backends/robot.md) - Low-level subscription methods
-- [Types Reference](types.md) - All pib3 types
+- [Camera, AI, and IMU Tutorial](../tutorials/camera-ai-imu.md) - step by step
+- [Real Robot](backends/robot.md) - the layer underneath
+- [Webots Simulation](backends/webots.md#simulated-perception) - the same in the simulation

@@ -37,6 +37,13 @@ theme:
     repo: fontawesome/brands/github
     logo: material/robot
 
+# Not a page, but part of the build.
+exclude_docs: |
+  /hooks/
+
+hooks:
+  - docs/hooks/sphinx_roles.py
+
 plugins:
   - search
   - mkdocstrings:
@@ -45,12 +52,17 @@ plugins:
           paths: [.]
           options:
             docstring_style: google
+            # "Returns:" holds one value and plain text, not a list of values.
+            docstring_options:
+              returns_multiple_items: false
+              returns_named_value: false
             show_source: true
             show_root_heading: true
             show_root_full_path: false
             show_symbol_type_heading: true
             show_symbol_type_toc: true
             members_order: source
+            filters: ["!^_"]
             merge_init_into_class: true
             separate_signature: true
             signature_crossrefs: true

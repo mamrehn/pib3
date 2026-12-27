@@ -1,301 +1,132 @@
 #!/usr/bin/env python3
 """
-Example: Camera, AI Detection, and IMU usage with pib3.
-
-This script demonstrates:
-1. Camera streaming
-2. AI object detection with model switching (on-demand)
-3. IMU sensor data access
-4. Vision-based head tracking
-
-Requirements:
-    pip install "pib3 @ git+https://github.com/mamrehn/pib3.git"
-    pip install opencv-python numpy
+Camera, AI and motion sensor of the real robot.
 
 Usage:
     python camera_ai_imu_example.py --host 172.26.34.149
+    python camera_ai_imu_example.py --demo camera      # the live picture
+    python camera_ai_imu_example.py --demo ai          # what the robot recognizes
+    python camera_ai_imu_example.py --demo imu         # acceleration and rotation
+    python camera_ai_imu_example.py --demo tracking    # the head follows a person
 
-    # Run specific demos
-    python camera_ai_imu_example.py --demo camera
-    python camera_ai_imu_example.py --demo ai
-    python camera_ai_imu_example.py --demo imu
-    python camera_ai_imu_example.py --demo tracking
-
-Note:
-    This example requires the physical robot with OAK-D Lite camera.
-    Camera/AI/IMU features are not available in Webots simulation yet.
+Without --host the robot named by the environment variable PIB3_HOST is used.
+Camera and AI work the same way in Webots, see webots_camera_view.py. The
+simulated pib has no motion sensor.
 """
 
 import argparse
 import time
-from typing import Optional
 
-import numpy as np
+import cv2
 
-import pib3
-
-# Optional: OpenCV for display
-try:
-    import cv2
-    HAS_CV2 = True
-except ImportError:
-    HAS_CV2 = False
-    print("Note: OpenCV not installed. Display features disabled.")
-    print("Install with: pip install opencv-python")
-
-# Import pib3 - will fail gracefully if not installed
-try:
-    from pib3 import AIModel, Robot, Joint
-    HAS_PIB3 = True
-except ImportError:
-    HAS_PIB3 = False
+from pib3 import AIModel, EmergencyStopError, Joint, Robot
 
 
-def demo_camera_streaming(robot, duration: float = 10.0):
-    """Demonstrate camera streaming."""
-    print("\n=== Camera Streaming Demo ===")
-    print("Streaming camera for", duration, "seconds...")
-
-    frame_count = 0
-    start_time = time.time()
-
-    def on_frame(jpeg_bytes):
-        nonlocal frame_count
-        frame_count += 1
-
-        if HAS_CV2:
-            # Decode JPEG to numpy array
-            img_array = np.frombuffer(jpeg_bytes, dtype=np.uint8)
-            frame = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
-
-            if frame is not None:
-                # Add frame counter overlay
-                cv2.putText(
-                    frame,
-                    f"Frame: {frame_count}",
-                    (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    1,
-                    (0, 255, 0),
-                    2,
-                )
-                cv2.imshow("pib3 Camera", frame)
-                cv2.waitKey(1)
-        else:
-            if frame_count % 30 == 0:
-                print(f"  Received frame {frame_count}, size: {len(jpeg_bytes)} bytes")
-
-    # Subscribe to camera (streaming starts automatically)
-    sub = robot.subscribe_camera_image(on_frame)
-
-    try:
-        time.sleep(duration)
-    finally:
-        # Unsubscribe (streaming stops automatically)
-        sub.unsubscribe()
-        if HAS_CV2:
-            cv2.destroyAllWindows()
-
-    elapsed = time.time() - start_time
-    fps = frame_count / elapsed
-    print(f"Received {frame_count} frames in {elapsed:.1f}s ({fps:.1f} FPS)")
+def demo_camera(robot, seconds):
+    """Show the live picture in a window."""
+    print("\n=== Camera ===")
+    count, started = 0, time.monotonic()
+    for frame in robot.camera.frames():           # every new image, until it stops
+        count += 1
+        image = frame.to_numpy()                  # height x width x 3, BGR
+        cv2.putText(image, f"{frame.age * 1000:.0f} ms old", (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+        cv2.imshow("pib3 camera (q: quit)", image)
+        if cv2.waitKey(1) == ord("q") or time.monotonic() - started > seconds:
+            frame.save("camera.jpg")              # the last one as a file
+            break
+    cv2.destroyAllWindows()
+    print(f"{count} images in {time.monotonic() - started:.1f} s")
 
 
-def demo_ai_detection(robot, duration: float = 15.0):
-    """Demonstrate AI object detection."""
-    print("\n=== AI Detection Demo ===")
-    print("Running AI detection for", duration, "seconds...")
-
-    # First, check which models the robot offers
-    print("\nQuerying available models...")
-    models = robot.ai.available_models()
-    if models:
-        print("Available models:")
-        for info in models:
-            state = "running" if info.active else ("ready" if info.available else "not installed")
-            print(f"  - {info.name}: {info.task} ({state})")
-    else:
-        print("  (No answer from /list_models)")
-
-    # Start YOLO26n; this returns when the robot reports it running (a few s).
+def demo_ai(robot, seconds):
+    """Print what the camera recognizes, twice per second."""
+    print("\n=== AI ===")
+    print("models of this robot:", ", ".join(m.name for m in robot.ai.available_models()))
+    # Returns when the robot reports the model running (a few seconds).
     if not robot.ai.set_model(AIModel.YOLO26S):
-        print("The robot did not start the model; see the warning above.")
-        return
-
-    seen = 0
-    end = time.time() + duration
-    while time.time() < end:
-        # latest_only: what the camera sees now, not every frame since the last call
-        detections = robot.ai.get_detections(timeout=1.0, latest_only=True)
-        if detections:
-            seen += 1
-            print(f"\nFPS {robot.ai.fps:.1f}, {len(detections)} object(s):")
-            for det in detections:
-                x1, y1, x2, y2 = det.bbox.to_pixels(1280, 720)
-                print(f"  → {det.label} ({det.confidence:.2f}) at ({x1},{y1})-({x2},{y2})")
-        time.sleep(0.5)
-
-    robot.ai.stop()   # releases the model; depth comes back
-    print(f"\nSaw objects in {seen} polls")
+        return                                    # the log says why
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        # latest_only: what the camera sees now, not every image since the last call
+        for thing in robot.ai.get_detections(timeout=1.0, latest_only=True):
+            x, y = thing.bbox.center              # 0..1 across the image
+            print(f"  {thing.label} ({thing.confidence:.0%}) at x={x:.2f}, y={y:.2f}")
+        print(f"  -- {robot.ai.fps:.0f} results per second")
+        robot.sleep(0.5)
+    robot.ai.stop()
 
 
-def demo_imu_data(robot, duration: float = 5.0):
-    """Demonstrate IMU sensor data access."""
-    print("\n=== IMU Data Demo ===")
-    print("Reading IMU data for", duration, "seconds...")
+def demo_imu(robot, seconds):
+    """Print acceleration and rotation five times per second (100 Hz arrive)."""
+    print("\n=== Motion sensor ===")
+    count = 0
 
-    # The camera publishes the IMU at a fixed 100 Hz; there is nothing to set.
-    sample_count = 0
+    def on_imu(message):
+        nonlocal count
+        count += 1
+        if count % 20 == 0:
+            a, w = message["linear_acceleration"], message["angular_velocity"]
+            print(f"  acceleration {a['x']:6.2f} {a['y']:6.2f} {a['z']:6.2f} m/s²   "
+                  f"rotation {w['x']:6.2f} {w['y']:6.2f} {w['z']:6.2f} rad/s")
 
-    def on_imu(data):
-        nonlocal sample_count
-        sample_count += 1
-
-        # Full IMU data includes both accelerometer and gyroscope
-        accel = data.get('linear_acceleration', {})
-        gyro = data.get('angular_velocity', {})
-
-        if sample_count % 50 == 0:  # Print every 0.5 seconds at 100Hz
-            print(f"Sample {sample_count}:")
-            print(f"  Accel: x={accel.get('x', 0):7.3f}, "
-                  f"y={accel.get('y', 0):7.3f}, "
-                  f"z={accel.get('z', 0):7.3f} m/s²")
-            print(f"  Gyro:  x={gyro.get('x', 0):7.4f}, "
-                  f"y={gyro.get('y', 0):7.4f}, "
-                  f"z={gyro.get('z', 0):7.4f} rad/s")
-
-    # Subscribe to full IMU data
-    sub = robot.subscribe_imu(on_imu, data_type="full")
-
-    try:
-        time.sleep(duration)
-    finally:
-        sub.unsubscribe()
-
-    print(f"\nReceived {sample_count} IMU samples")
+    with robot.subscribe_imu(on_imu):             # ends with the block
+        robot.sleep(seconds)
+    print(f"{count} samples")
 
 
-def demo_person_tracking(robot, duration: float = 30.0):
-    """Demonstrate vision-based person tracking with head movement."""
-    print("\n=== Person Tracking Demo ===")
-    print("Tracking persons for", duration, "seconds...")
-    print("The robot will turn its head to follow detected persons.")
+def demo_tracking(robot, seconds):
+    """Turn the head so that a person stays in the middle of the picture.
 
-    # YOLO26n detects the 80 COCO classes, "person" among them
-    print("Starting the YOLO26n model...")
+    The camera sits in the head: every turn moves the picture. So the program
+    does not compute a position for the head. It corrects the current one a
+    little with every result, until the person is in the middle.
+    """
+    print("\n=== Follow a person ===")
+    gain = 8            # percent of the head's range per picture width of error
+    dead_zone = 0.05    # an error below this is fine: the head would only tremble
     if not robot.ai.set_model(AIModel.YOLO26S):
-        print("The robot did not start the model; see the warning above.")
         return
+    robot.set_joint(Joint.TURN_HEAD, 50)
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and not robot.stopped:
+        people = [d for d in robot.ai.get_detections(timeout=1.0, latest_only=True)
+                  if d.label == "person"]
+        if people:
+            nearest = max(people, key=lambda d: d.bbox.area)
+            error = nearest.bbox.center[0] - 0.5  # > 0: the person is on the right
+            head = robot.get_joint(Joint.TURN_HEAD)
+            if abs(error) > dead_zone:
+                # A larger value turns the head to the right.
+                target = min(max(head + gain * error, 10), 90)
+                robot.set_joint(Joint.TURN_HEAD, target, async_=True)
+            print(f"  person at x={error + 0.5:.2f}, head at {head:.0f} %")
+        robot.sleep(0.2)
+    robot.ai.stop()
+    robot.set_joint(Joint.TURN_HEAD, 50)
 
-    try:
-        # Center head initially
-        robot.set_joint(Joint.TURN_HEAD, 50)
-        end = time.time() + duration
-        while time.time() < end:
-            # Only the newest frame: an older one would point the head at
-            # where the person was.
-            people = [d for d in robot.ai.get_detections(timeout=1.0, latest_only=True)
-                      if d.label == "person" and d.confidence > 0.5]
-            if people:
-                center_x = max(people, key=lambda d: d.confidence).bbox.center[0]
 
-                # Map center_x (0-1) to head position (0-100%)
-                # Invert: person on left → head turns left (higher %)
-                head_pos = (1.0 - center_x) * 40 + 30  # Range: 30-70%
-                robot.set_joint(Joint.TURN_HEAD, head_pos)
-                print(f"Person at x={center_x:.2f} → head at {head_pos:.0f}%")
-            time.sleep(0.1)
-    finally:
-        robot.ai.stop()
-        # Return head to center
-        robot.set_joint(Joint.TURN_HEAD, 50)
-
-    print("Tracking complete.")
+DEMOS = {"camera": demo_camera, "ai": demo_ai, "imu": demo_imu, "tracking": demo_tracking}
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="pib3 Camera, AI, and IMU Example",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python camera_ai_imu_example.py --host 172.26.34.149
-  python camera_ai_imu_example.py --demo camera --duration 20
-  python camera_ai_imu_example.py --demo ai
-  python camera_ai_imu_example.py --demo tracking
-        """
-    )
-
-    print(f'piB3 version: {pib3.__version__}')
-
-    host_michael = '172.26.34.222', 'Michael'
-    host_wolfgang = '172.26.46.47', 'Wolfgang'
-    host_richard = '172.26.30.35', 'Richard'
-    host_martin = '172.26.34.149', 'Martin'  # robot with arms
-
-    host_ip, host_name = host_wolfgang
-
-    print(f'I choose you "{host_name}"!')
-
-    parser.add_argument(
-        "--host",
-        default=host_ip,
-        help=f"Robot IP address (default: {host_ip})"
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=9090,
-        help="Rosbridge port (default: 9090)"
-    )
-    parser.add_argument(
-        "--demo",
-        choices=["camera", "ai", "imu", "tracking", "all"],
-        default="all",
-        help="Which demo to run (default: all)"
-    )
-    parser.add_argument(
-        "--duration",
-        type=float,
-        default=10.0,
-        help="Duration for each demo in seconds (default: 10)"
-    )
+    parser = argparse.ArgumentParser(description="Camera, AI and motion sensor of the real robot.")
+    parser.add_argument("--host", help="address of the robot (default: PIB3_HOST)")
+    parser.add_argument("--port", type=int, default=9090, help="rosbridge port")
+    parser.add_argument("--demo", choices=[*DEMOS, "all"], default="all")
+    parser.add_argument("--duration", type=float, default=10.0, help="seconds per demo")
     args = parser.parse_args()
-
-    # Check pib3 is installed
-    if not HAS_PIB3:
-        print("Error: pib3 not installed.")
-        print("Install with: pip install 'pib3 @ git+https://github.com/mamrehn/pib3.git'")
-        return
-
-    print(f"Connecting to robot at {args.host}:{args.port}...")
 
     try:
         with Robot(host=args.host, port=args.port) as robot:
-            print(f"Connected: {robot.is_connected}")
-
-            if args.demo in ("camera", "all"):
-                demo_camera_streaming(robot, args.duration)
-
-            if args.demo in ("ai", "all"):
-                demo_ai_detection(robot, args.duration)
-
-            if args.demo in ("imu", "all"):
-                demo_imu_data(robot, min(args.duration, 5.0))
-
-            if args.demo in ("tracking", "all"):
-                demo_person_tracking(robot, args.duration)
-
-            print("\n=== All demos complete ===")
-
-    except ConnectionError as e:
-        print(f"Connection failed: {e}")
-        print("\nTroubleshooting:")
-        print("1. Check robot is powered on and connected to network")
-        print("2. Verify rosbridge_server is running on the robot")
-        print(f"3. Confirm IP address is correct: {args.host}")
-    except KeyboardInterrupt:
-        print("\nInterrupted by user")
+            print(f"Connected to {robot.host}.")
+            for name, demo in DEMOS.items():
+                if args.demo in (name, "all"):
+                    demo(robot, args.duration)
+    except ConnectionError as exc:
+        print(exc)
+    except EmergencyStopError as exc:
+        print(f"\nStopped: {exc}")
 
 
 if __name__ == "__main__":
