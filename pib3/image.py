@@ -1,15 +1,20 @@
-"""Image to sketch conversion for pib3 package."""
+"""From a picture to the strokes of a pen.
 
+A drawn line becomes one stroke along its middle, a filled shape becomes its
+outline. See :func:`image_to_sketch`.
+"""
+
+from functools import lru_cache
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
+
 import numpy as np
 
 from .config import ImageConfig
 from .types import Sketch, Stroke
 
-# Check for optional dependencies
 try:
-    from PIL import Image
+    from PIL import Image, ImageOps
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
@@ -17,288 +22,398 @@ except ImportError:
 try:
     import cv2
     HAS_CV2 = True
-except ImportError:
+except ImportError:             # also on a Linux without a desktop: libGL is missing
     HAS_CV2 = False
 
+# A pen needs no more pixels than this; photos are made smaller first.
+_LARGEST = 1000
 
-def _check_dependencies():
-    """Check that required dependencies are available."""
-    if not HAS_PIL:
-        raise ImportError(
-            "Pillow is required for image processing. "
-            "Install with: pip install Pillow"
-        )
-    if not HAS_CV2:
-        raise ImportError(
-            "opencv-python is required for contour detection. "
-            "Install with: pip install opencv-python"
-        )
+# Points (N, 2) as x, y in pixels, and whether the last leads back to the first.
+_Line = Tuple[np.ndarray, bool]
 
 
-def _load_image_to_array(
-    image: Union[str, Path, np.ndarray, "Image.Image"]
-) -> Tuple[np.ndarray, Tuple[int, int]]:
+def _check_dependencies() -> None:
+    for available, module, package in ((HAS_PIL, "PIL", "Pillow"), (HAS_CV2, "cv2", "opencv-python")):
+        if not available:
+            raise ImportError(
+                f"Pictures need {package}, but `import {module}` fails here. "
+                f"Install it with: pip install {package}"
+            )
+
+
+# ==================== the picture ====================
+
+
+def _to_gray(image) -> np.ndarray:
+    """Any picture as its brightness (H, W): 0 is black, 255 is white."""
+    if isinstance(image, (str, Path)):
+        try:
+            with Image.open(image) as file:
+                return _to_gray(file)
+        except (OSError, SyntaxError) as exc:
+            if getattr(exc, "errno", None) is not None:
+                raise                                     # not found, not allowed, ...
+            raise ValueError(f"{image} is not a picture, or damaged: {exc}") from exc
+    if isinstance(image, Image.Image):
+        image = ImageOps.exif_transpose(image)            # phones store how they were held
+        if image.mode[0] not in "IF":                     # those hold 16 or 32 bits per pixel
+            clear = "A" in image.mode or image.mode == "P" or "transparency" in image.info
+            image = image.convert("RGBA" if clear else "RGB")
+        image = np.asarray(image)
+    if not isinstance(image, np.ndarray):
+        raise ValueError(f"A picture is a file, a numpy array or a PIL image; got {type(image).__name__}.")
+    if image.ndim not in (2, 3) or not image.size or (image.ndim == 3 and image.shape[2] > 4):
+        raise ValueError(f"A picture has the shape (height, width) or (height, width, 1 to 4); got {image.shape}.")
+
+    values: np.ndarray = np.nan_to_num(image.astype(np.float32))
+    largest = float(values.max())
+    if largest <= 1.0 + 1e-6:
+        values = values * 255.0                           # shares, or a mask of 0 and 1
+    elif largest > 255.0:
+        values = values / 257.0                           # 16 bits: 65535 is white
+    values = np.clip(values, 0.0, 255.0)
+    if values.ndim == 2:
+        return values
+    channels = values.shape[2]
+    gray: np.ndarray = values[:, :, 0]
+    if channels > 2:
+        gray = values[:, :, :3] @ np.array([0.299, 0.587, 0.114], np.float32)
+    if channels in (2, 4):                                # transparent is white, like paper
+        opaque = values[:, :, -1] / 255.0
+        gray = gray * opaque + 255.0 * (1.0 - opaque)
+    return gray
+
+
+def _paper_brightness(gray: np.ndarray) -> np.ndarray:
+    """The brightness that the bare paper has at every pixel.
+
+    A photo is darker at one side than at the other. A bent surface follows
+    that; it begins with the picture's border, where there is paper, and goes
+    on with everything that is as bright.
     """
-    Load image from various sources and convert to grayscale numpy array.
+    small = cv2.resize(gray, (48, 48), interpolation=cv2.INTER_AREA).astype(float).ravel()
+    y, x = np.mgrid[-1:1:48j, -1:1:48j].reshape(2, -1)
+    terms = np.stack([np.ones_like(x), x, y, x * y, x * x, y * y], axis=1)
+    paper = np.maximum(np.abs(x), np.abs(y)) > 0.99
+    for _ in range(12):
+        surface = terms @ np.linalg.lstsq(terms[paper], small[paper], rcond=None)[0]
+        off = np.abs(small - surface)
+        now = off <= max(4.0, 4.5 * float(np.median(off[paper])))
+        if (now == paper).all() or now.sum() < 20:
+            break
+        paper = now
+    height, width = gray.shape
+    return cv2.resize(surface.reshape(48, 48).astype(np.float32), (width, height), interpolation=cv2.INTER_LINEAR)
+
+
+def _find_ink(gray: np.ndarray, threshold: Union[int, float, str], auto_foreground: bool) -> np.ndarray:
+    """Which pixels are drawn (True), and which are paper."""
+    if threshold != "auto":
+        ink = gray < float(threshold)
+        border = np.concatenate([ink[0], ink[-1], ink[1:-1, 0], ink[1:-1, -1]])
+        # Paper surrounds a drawing: if the border is dark, the lines are light.
+        return ~ink if auto_foreground and border.mean() > 0.5 else ink
+
+    contrast = _paper_brightness(gray) - gray
+    few = -min(20, contrast.size)                         # single wrong pixels do not count
+    dark, light = (float(np.partition(c, few, axis=None)[few]) for c in (contrast, -contrast))
+    if auto_foreground and light > dark:
+        contrast, dark = -contrast, light                 # light lines on a dark ground
+    noise = float(np.percentile(np.abs(contrast), 25)) / 0.32
+    return contrast > max(30.0, 6.0 * noise, 0.3 * dark)
+
+
+# ==================== lines and shapes ====================
+
+
+@lru_cache(maxsize=None)
+def _thinning_tables() -> Tuple[np.ndarray, np.ndarray, List[bool]]:
+    """What to do with a pixel, by the neighbours it has (a number from 0 to 255).
+
+    The first two say whether it stays in the two halves of a thinning step
+    (Zhang and Suen), the third whether a line stays whole without it.
+    """
+    stays = np.ones((2, 256), np.uint8)
+    needless = [False] * 256
+    for code in range(256):
+        n = [(code >> bit) & 1 for bit in range(8)]       # clockwise from the upper neighbour
+        up, right, down, left = n[0], n[2], n[4], n[6]
+        begins = sum(not n[i] and n[(i + 1) % 8] for i in range(8))
+        if 2 <= sum(n) <= 6 and begins == 1:
+            stays[0, code] = right and down and (up or left)
+            stays[1, code] = up and left and (right or down)
+        gaps = sum((not n[i]) and (n[i + 1] or n[(i + 2) % 8]) for i in (0, 2, 4, 6))
+        needless[code] = sum(n) >= 2 and gaps == 1
+    return stays[0], stays[1], needless
+
+
+def _thin(ink: np.ndarray) -> np.ndarray:
+    """The middle of every line, one pixel wide; of a dot, one pixel."""
+    first, second, needless = _thinning_tables()
+    pixels: np.ndarray = np.pad(ink, 1).astype(np.uint8)
+    count, labels, _, centres = cv2.connectedComponentsWithStats(pixels, connectivity=8)
+    neighbours = np.array([[128, 1, 2], [64, 0, 4], [32, 16, 8]], np.float32)
+    left = -1
+    while left != (left := cv2.countNonZero(pixels)):
+        for table in (first, second):
+            code = cv2.filter2D(pixels, cv2.CV_8U, neighbours, borderType=cv2.BORDER_CONSTANT)
+            pixels = cv2.bitwise_and(pixels, cv2.LUT(code, table))
+    # The last four pixels of a dot vanish together.
+    gone = np.setdiff1d(np.arange(1, count), labels[pixels > 0])
+    column, row = np.round(centres[gone]).astype(int).T
+    pixels[row, column] = 1
+
+    # Corners of steps are left over; without them, only crossings have more
+    # than two neighbours.
+    width = pixels.shape[1]
+    around = (-width, 1 - width, 1, 1 + width, width, width - 1, -1, -1 - width)
+    flat = pixels.ravel().tolist()
+    for p in np.flatnonzero(pixels).tolist():
+        if needless[sum(flat[p + step] << bit for bit, step in enumerate(around))]:
+            flat[p] = 0
+    return np.array(flat, bool).reshape(pixels.shape)[1:-1, 1:-1]
+
+
+def _split(ink: np.ndarray, trace: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """What of the ink is lines, and what is filled shapes.
 
     Returns:
-        Tuple of (grayscale_array, (width, height))
+        (centre lines, shapes, thickness): two masks, and for every pixel how
+        thick the ink is there.
     """
-    # Luminance weights (ITU-R BT.601)
-    _W = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    pixels = ink.astype(np.uint8)
+    inside = cv2.distanceTransform(pixels, cv2.DIST_L2, 5)
+    thickness = np.maximum(2.0 * inside - 1.0, 0.0)
+    if trace == "outline":
+        return np.zeros_like(ink), ink, thickness
+    if trace == "centerline" or not ink.any():
+        return _thin(ink), np.zeros_like(ink), thickness
 
-    def _to_uint8(a: np.ndarray) -> np.ndarray:
-        """Normalize an arbitrary-dtype image to uint8 in [0, 255]."""
-        if a.dtype == np.uint8:
-            return a
-        if a.dtype == np.uint16:
-            return (a.astype(np.float32) * (255.0 / 65535.0)).astype(np.uint8)
-        if np.issubdtype(a.dtype, np.floating):
-            hi = float(a.max()) if a.size else 0.0
-            scale = 1.0 if hi > 1.0 + 1e-6 else 255.0
-            return np.clip(a.astype(np.float32) * scale, 0, 255).astype(np.uint8)
-        return np.clip(a, 0, 255).astype(np.uint8)
+    def parts(mask: np.ndarray):
+        """The connected parts of a mask: number, labels, area, largest extent, thickness."""
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        widest = np.zeros(count)
+        np.maximum.at(widest, labels[mask], thickness[mask])
+        return count, labels, stats[:, cv2.CC_STAT_AREA], stats[:, 2:4].max(axis=1), widest
 
-    def _rgb_to_gray(rgb: np.ndarray) -> np.ndarray:
-        rgb_f = rgb.astype(np.float32)
-        return (rgb_f @ _W)
+    # Whatever holds a disc of 2.5 % of the picture may be a shape; the small
+    # knots where thin lines cross are none.
+    size = max(ink.shape)
+    radius = 0.0125 * size
+    solid = np.zeros_like(ink)
+    if (inside > radius).any():
+        outside = cv2.distanceTransform((inside <= radius).astype(np.uint8), cv2.DIST_L2, 5)
+        solid = ink & (outside <= radius + 2.0)
+        count, labels, area, _, _ = parts(solid)
+        solid &= (area > 16.0 * radius ** 2)[labels]
 
-    def _composite_alpha(rgb: np.ndarray, alpha_u8: np.ndarray) -> np.ndarray:
-        """Alpha-composite RGB against white background; returns uint8 gray."""
-        gray = _rgb_to_gray(rgb)
-        a = alpha_u8.astype(np.float32) / 255.0
-        out = gray * a + 255.0 * (1.0 - a)
-        return np.clip(out, 0, 255).astype(np.uint8)
+    # Bold lines are long for their thickness, and equally thick everywhere.
+    count, labels, area, _, widest = parts(solid)
+    bold = (widest <= 0.06 * size) & (area >= 2.5 * widest ** 2)
+    bold[0] = False
+    middle = _thin(bold[labels])
+    on, thick = labels[middle], thickness[middle]
+    for part in np.flatnonzero(bold):
+        along = thick[on == part]
+        usual = np.median(along)
+        bold[part] = np.mean((along > 0.6 * usual) & (along < 1.5 * usual)) >= 0.7
+    shapes = solid & ~bold[labels]
 
-    if isinstance(image, np.ndarray):
-        arr = image
-        if arr.ndim == 3:
-            arr_u8 = _to_uint8(arr)
-            if arr_u8.shape[2] == 4:  # RGBA
-                arr = _composite_alpha(arr_u8[:, :, :3], arr_u8[:, :, 3])
-            elif arr_u8.shape[2] == 3:  # RGB
-                arr = np.clip(_rgb_to_gray(arr_u8), 0, 255).astype(np.uint8)
-            elif arr_u8.shape[2] == 2:  # LA
-                arr = _composite_alpha(
-                    np.repeat(arr_u8[:, :, :1], 3, axis=2), arr_u8[:, :, 1]
-                )
-            elif arr_u8.shape[2] == 1:  # single channel
-                arr = arr_u8[:, :, 0]
-            else:
-                raise ValueError(f"Unsupported channel count: {arr_u8.shape[2]}")
-        elif arr.ndim == 2:
-            arr = _to_uint8(arr)
-        else:
-            raise ValueError(f"Unsupported image ndim: {arr.ndim}")
-        height, width = arr.shape[:2]
-        return arr, (width, height)
-
-    if HAS_PIL:
-        if isinstance(image, (str, Path)):
-            img = Image.open(image)
-        else:
-            img = image  # Assume PIL Image
-
-        width, height = img.size
-
-        if img.mode in ('RGBA', 'LA', 'P'):
-            if img.mode != 'RGBA':
-                img = img.convert('RGBA')
-            img_array = np.asarray(img, dtype=np.uint8)
-            arr = _composite_alpha(img_array[:, :, :3], img_array[:, :, 3])
-        elif img.mode == 'L':
-            arr = np.asarray(img, dtype=np.uint8)
-        else:
-            rgb = np.asarray(img.convert('RGB'), dtype=np.uint8)
-            arr = np.clip(_rgb_to_gray(rgb), 0, 255).astype(np.uint8)
-
-        return arr, (width, height)
-
-    raise ValueError("Cannot load image: unsupported type and PIL not available")
+    # What sticks out of a shape is a line if it is long and thin, else a corner.
+    count, labels, area, extent, widest = parts(ink & ~shapes)
+    touching = cv2.dilate(shapes.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    corner = np.isin(np.arange(count), labels[touching]) & ((extent < 4.0 * radius) | (area < 4.0 * widest ** 2))
+    corner[0] = False
+    shapes |= corner[labels]
+    return _thin(ink & ~shapes), shapes, thickness
 
 
-def _threshold_image(
-    gray_array: np.ndarray,
-    threshold: int = 128,
-    auto_foreground: bool = True,
-) -> np.ndarray:
-    """
-    Convert grayscale image to binary.
-
-    Args:
-        gray_array: Grayscale image (0-255)
-        threshold: Pixel value threshold
-        auto_foreground: Auto-detect which polarity is the background by
-            sampling the 1-pixel border. Whichever polarity dominates the
-            perimeter is treated as background; the other is drawn.
-
-    Returns:
-        Binary image where True = foreground (to draw)
-    """
-    # Apply threshold: pixels below threshold are foreground
-    binary = gray_array < threshold
-
-    if auto_foreground and binary.ndim == 2 and binary.size > 0:
-        # Perimeter-only heuristic: a correctly-oriented line drawing almost
-        # always has a clean border (paper edge / framing), so the majority of
-        # border pixels tell us the background polarity.  Counting the whole
-        # image instead flips dense drawings incorrectly once strokes cover
-        # >50% of the area.
-        h, w = binary.shape
-        if h >= 2 and w >= 2:
-            top = binary[0, :]
-            bottom = binary[-1, :]
-            # Exclude corners (already counted in top/bottom) to avoid double-counting.
-            left = binary[1:-1, 0]
-            right = binary[1:-1, -1]
-            border = np.concatenate([top, bottom, left, right])
-        else:
-            border = binary.ravel()
-
-        if border.size > 0 and np.sum(border) > border.size / 2:
-            # Border is mostly foreground -> image is inverted (dark bg, light fg).
-            binary = ~binary
-
-    return binary
+def _outlines(shapes: np.ndarray, tolerance: float) -> List[_Line]:
+    """The outlines of filled shapes, and of the holes in them."""
+    found, _ = cv2.findContours(shapes.astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+    lines = []
+    for contour in found:
+        points = cv2.approxPolyDP(contour, tolerance, True).reshape(-1, 2).astype(float)
+        lines.append((points, len(points) > 2))
+    return lines
 
 
-def _vectorize_contours_cv2(
-    binary_image: np.ndarray,
-    simplify_tolerance: float = 1.0,
-) -> List[Tuple[np.ndarray, bool]]:
-    """Vectorize contours using OpenCV."""
-    img_uint8 = (binary_image.astype(np.uint8)) * 255
+def _at(thickness: np.ndarray, place: np.ndarray) -> float:
+    """How thick the ink is at a place (x, y)."""
+    column, row = np.clip(np.round(place).astype(int), 0, np.array(thickness.shape[::-1]) - 1)
+    return float(thickness[row, column])
 
-    contours_cv, _ = cv2.findContours(
-        img_uint8,
-        cv2.RETR_LIST,
-        cv2.CHAIN_APPROX_NONE
-    )
 
-    contours = []
-    for contour_cv in contours_cv:
-        if len(contour_cv) < 3:
+def _center_lines(middle: np.ndarray, thickness: np.ndarray, tolerance: float) -> List[_Line]:
+    """The strokes that draw a centre line: straight on where lines cross."""
+    width = middle.shape[1] + 2
+    pixels = set(np.flatnonzero(np.pad(middle, 1)).tolist())
+    around = (-width, 1, width, -1, 1 - width, 1 + width, width - 1, -1 - width)
+    near = {p: [p + step for step in around if p + step in pixels] for p in pixels}
+
+    def place(p: int) -> np.ndarray:
+        return np.array([p % width - 1, p // width - 1], float)
+
+    # Ends and crossings. The pixels of one crossing belong together.
+    node: Dict[int, int] = {}
+    spots: List[np.ndarray] = []
+    for p in sorted(pixels):
+        if len(near[p]) == 2 or p in node:
             continue
+        node[p] = len(spots)
+        group = [p]
+        for q in group:                                   # grows while it is read
+            for r in near[q]:
+                if len(near[q]) > 2 and len(near[r]) > 2 and r not in node:
+                    node[r] = len(spots)
+                    group.append(r)
+        spots.append(np.mean([place(q) for q in group], axis=0))
 
-        # Simplify using approxPolyDP
-        simplified = cv2.approxPolyDP(contour_cv, simplify_tolerance, closed=True)
+    def walk(before: int, p: int) -> List[int]:
+        """The pixels from p on, up to the next end or crossing (or round to p)."""
+        way = [p]
+        while p not in node:
+            before, p = p, next(q for q in near[p] if q != before)
+            if p == way[0]:
+                break
+            way.append(p)
+        return way
 
-        # Convert to numpy array of (x, y)
-        points = np.array([[pt[0][0], pt[0][1]] for pt in simplified], dtype=np.float64)
-
-        if len(points) >= 2:
-            contours.append((points, True))  # OpenCV contours are typically closed
-
-    return contours
-
-
-def _vectorize_contours(
-    binary_image: np.ndarray,
-    simplify_tolerance: float = 1.0,
-) -> List[Tuple[np.ndarray, bool]]:
-    """Vectorize binary image to contours."""
-    if HAS_CV2:
-        return _vectorize_contours_cv2(binary_image, simplify_tolerance)
-    else:
-        raise ImportError("opencv-python not available")
-
-
-def _normalize_coordinates(
-    contours: List[Tuple[np.ndarray, bool]],
-    image_width: int,
-    image_height: int,
-    margin: float = 0.05,
-) -> List[Tuple[np.ndarray, bool]]:
-    """Convert pixel coordinates to normalized [0, 1] range.
-
-    Both axes share one scale, so the drawing keeps its proportions: a circle
-    in a wide image stays a circle and is centred on the shorter axis.
-    (Separate scales used to squeeze every non-square image into a square.)
-    """
-    scale = (1.0 - 2 * margin) / max(image_width, image_height, 1)
-    offset_x = (1.0 - image_width * scale) / 2.0
-    offset_y = (1.0 - image_height * scale) / 2.0
-    normalized = []
-
-    for points, closed in contours:
-        norm_points = np.empty_like(points)
-        norm_points[:, 0] = offset_x + points[:, 0] * scale
-        norm_points[:, 1] = offset_y + points[:, 1] * scale
-        normalized.append((norm_points, closed))
-
-    return normalized
-
-
-def _filter_small_contours(
-    contours: List[Tuple[np.ndarray, bool]],
-    min_length: float = 10.0,
-    min_points: int = 3,
-) -> List[Tuple[np.ndarray, bool]]:
-    """Remove contours that are too small."""
-    filtered = []
-    for points, closed in contours:
-        if len(points) < min_points:
-            continue
-
-        # Calculate total arc length
-        diffs = np.diff(points, axis=0)
-        length = np.sum(np.linalg.norm(diffs, axis=1))
-
-        if length >= min_length:
-            filtered.append((points, closed))
-
-    return filtered
-
-
-def _optimize_path_order(
-    contours: List[Tuple[np.ndarray, bool]],
-) -> List[Tuple[np.ndarray, bool]]:
-    """Optimize contour order to minimize travel distance using nearest-neighbor."""
-    if len(contours) <= 1:
-        return contours
-
-    remaining = list(range(len(contours)))
-    ordered = []
-
-    # Start with first contour
-    current_idx = remaining.pop(0)
-    points, closed = contours[current_idx]
-    ordered.append((points, closed))
-    current_end = points[-1]
-
-    while remaining:
-        min_dist = float('inf')
-        min_idx = 0
-        reverse = False
-
-        for i, idx in enumerate(remaining):
-            points, closed = contours[idx]
-            if len(points) == 0:
+    # The pieces of line between them, single dots, and rings.
+    pieces: List[Tuple[int, int, List[int]]] = []
+    lines: List[_Line] = []
+    done = set()
+    for p in node:
+        if not near[p]:
+            lines.append((place(p)[None], False))
+        for q in near[p]:
+            if node.get(q) == node[p] or (p, q) in done:
                 continue
+            way = walk(p, q)
+            done.update([(p, q), (way[-1], way[-2] if len(way) > 1 else p)])
+            pieces.append((node[p], node[way[-1]], way[:-1]))
+    rest = pixels.difference(node, *(way for _, _, way in pieces))
+    for p in sorted(rest):
+        if p in rest:
+            way = walk(near[p][0], p)
+            rest.difference_update(way)
+            lines.append((_simplify(np.array([place(q) for q in way]), True, tolerance), True))
 
-            # Distance to start of contour
-            dist_start = np.sum((points[0] - current_end) ** 2)
+    # Thinning turns the crossing of two thick lines into two forks with a
+    # short piece between them, and gives thick ends a little beard.
+    degree = np.bincount([end for a, b, _ in pieces for end in (a, b)], minlength=len(spots))
+    joined = list(range(len(spots)))
 
-            # Distance to end of contour (would need to reverse)
-            dist_end = np.sum((points[-1] - current_end) ** 2)
+    def root(i: int) -> int:
+        while joined[i] != i:
+            i = joined[i]
+        return i
 
-            if dist_start < min_dist:
-                min_dist = dist_start
-                min_idx = i
-                reverse = False
-            if dist_end < min_dist:
-                min_dist = dist_end
-                min_idx = i
-                reverse = True
+    kept = []
+    for a, b, way in pieces:
+        length = len(way) + 1
+        if degree[a] > 1 and degree[b] > 1:               # between two crossings
+            if length < 0.8 * _at(thickness, (spots[a] + spots[b]) / 2):
+                joined[root(b)] = root(a)
+                continue
+        elif degree[a] > 1 or degree[b] > 1:              # from a crossing to an end
+            if length < 0.75 * _at(thickness, spots[a] if degree[a] > 1 else spots[b]):
+                continue
+        kept.append((a, b, way))
+    groups: Dict[int, List[np.ndarray]] = {}
+    for i, spot in enumerate(spots):
+        groups.setdefault(root(i), []).append(spot)
+    centre = {i: np.mean(group, axis=0) for i, group in groups.items()}
+    chains = [(root(a), root(b), np.array([place(p) for p in way]).reshape(-1, 2)) for a, b, way in kept]
 
-        # Add the nearest contour (possibly reversed)
-        next_idx = remaining.pop(min_idx)
-        points, closed = contours[next_idx]
-        if reverse:
-            points = points[::-1].copy()
+    # At a crossing, the pen goes on into the piece that leads straight on.
+    ends: Dict[int, List[Tuple[int, int, np.ndarray]]] = {}
+    for i, (a, b, points) in enumerate(chains):
+        for side, spot_id, inward in ((0, a, points), (1, b, points[::-1])):
+            far = inward[: max(4, int(1.5 * _at(thickness, centre[spot_id])))]
+            away = (far[-1] if len(far) else centre[b if side == 0 else a]) - centre[spot_id]
+            ends.setdefault(spot_id, []).append((i, side, away / max(float(np.linalg.norm(away)), 1e-9)))
+    follows: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    for here in ends.values():
+        pairs = sorted(
+            (float(u @ v), (i, e), (j, f))
+            for n, (i, e, u) in enumerate(here) for (j, f, v) in here[n + 1:]
+        )
+        for cosine, one, other in pairs:
+            if (cosine < -0.5 or len(here) == 2) and one not in follows and other not in follows:
+                follows[one], follows[other] = other, one
+
+    used = set()
+    loose = [(i, e) for i in range(len(chains)) for e in (0, 1) if (i, e) not in follows]
+    for begin in loose + [(i, 0) for i in range(len(chains))]:
+        drawn: List[np.ndarray] = []
+        now: Optional[Tuple[int, int]] = begin
+        while now is not None and now[0] not in used:
+            i, end = now
+            used.add(i)
+            a, b, inner = chains[i]
+            drawn += [centre[a], *inner] if end == 0 else [centre[b], *inner[::-1]]
+            last = b if end == 0 else a
+            now = follows.get((i, 1 - end))
+        if drawn:
+            closed = now == begin
+            if closed:
+                lines.append((_simplify(np.array(drawn), True, tolerance), True))
+                continue
+            line = _simplify(np.array(drawn + [centre[last]]), False, tolerance)
+            middle_of_it = line.mean(axis=0)
+            if Stroke(line).length() < 0.5 * _at(thickness, middle_of_it):
+                lines.append((middle_of_it[None], False))         # a dot that is not quite round
+                continue
+            # Thinning has shortened the free ends by half the thickness.
+            a, b, _ = chains[begin[0]]
+            first = a if begin[1] == 0 else b
+            for spot_id, tip, before in ((first, 0, 1), (last, -1, -2)):
+                if len(ends[spot_id]) == 1 and len(line) > 1:
+                    away = line[tip] - line[before]
+                    line[tip] += away / np.linalg.norm(away) * max(_at(thickness, centre[spot_id]) - 1.0, 0.0) / 2.0
+            lines.append((line, False))
+    return lines
+
+
+def _simplify(points: np.ndarray, closed: bool, tolerance: float) -> np.ndarray:
+    """A chain of pixels as a smooth line with few points."""
+    if len(points) < 3:
+        return points
+    if len(points) > 6:                                   # pixels go in steps: take the mean of five
+        around = np.pad(points, ((2, 2), (0, 0)), mode="wrap" if closed else "edge")
+        smooth = np.mean([around[i: len(points) + i] for i in range(5)], axis=0)
+        points = smooth if closed else np.vstack([points[:1], smooth[2:-2], points[-1:]])
+    return cv2.approxPolyDP(points.astype(np.float32)[:, None], tolerance, closed).reshape(-1, 2).astype(float)
+
+
+# ==================== the drawing ====================
+
+
+def _in_drawing_order(lines: List[_Line]) -> List[_Line]:
+    """Always go on with the nearest line, so the pen travels little in the air.
+
+    A line may be drawn from either end; a closed one may begin anywhere.
+    """
+    if not lines:
+        return []
+    owner, corner = np.array([
+        (i, k) for i, (points, closed) in enumerate(lines)
+        for k in (range(len(points)) if closed else sorted({0, len(points) - 1}))
+    ]).T
+    places = np.array([lines[i][0][k] for i, k in zip(owner, corner)])
+    ordered, pen = [], np.zeros(2)
+    for _ in range(len(lines)):
+        nearest = int(np.argmin(((places - pen) ** 2).sum(axis=1)))
+        i, k = owner[nearest], corner[nearest]
+        points, closed = lines[i]
+        if closed:
+            points = np.roll(points, -k, axis=0)
+        elif k:
+            points = points[::-1]
         ordered.append((points, closed))
-        current_end = points[-1]
-
+        pen = points[0] if closed else points[-1]
+        places[owner == i] = np.inf
     return ordered
 
 
@@ -307,60 +422,74 @@ def image_to_sketch(
     config: Optional[ImageConfig] = None,
 ) -> Sketch:
     """
-    Convert an image to a Sketch (collection of Strokes).
+    Turn a picture into the strokes that draw it.
 
-    Extracts contours from the image, simplifies them, normalizes coordinates
-    to [0,1] range, and optimizes drawing order.
+    A drawn line becomes one stroke along its middle; a filled shape becomes
+    its outline. That works for line drawings, writing, icons and photos of a
+    sheet of paper, but not for photos of people or landscapes.
 
     Args:
-        image: Input image as file path, numpy array (H,W or H,W,C), or PIL Image.
-        config: Image processing configuration. Uses defaults if None.
+        image: The picture: path of a file, numpy array (H, W) or (H, W, C)
+            with RGB colours, or PIL Image.
+        config: How to read the picture. Uses defaults if None.
 
     Returns:
-        Sketch object containing extracted strokes with normalized coordinates.
-        (0,0) = top-left, (1,1) = bottom-right.
+        Sketch with the strokes in the order in which to draw them, in
+        coordinates from 0 to 1: (0, 0) = top-left, (1, 1) = bottom-right.
+        The picture keeps its proportions. Without any line, the sketch is
+        empty.
 
     Raises:
-        ImportError: If required dependencies (Pillow, opencv) are missing.
-        FileNotFoundError: If image path doesn't exist.
-        ValueError: If image format is unsupported.
+        FileNotFoundError: If the file does not exist.
+        ValueError: If this is no picture, or the configuration is invalid.
+        ImportError: If Pillow or OpenCV cannot be loaded.
 
     Examples:
         >>> sketch = image_to_sketch("drawing.png")
         >>> print(f"Extracted {len(sketch)} strokes")
+        >>> sketch.to_image().show()              # what pib is going to draw
     """
     _check_dependencies()
+    config = config or ImageConfig()
+    if config.trace not in ("auto", "centerline", "outline"):
+        raise ValueError(f"ImageConfig.trace must be 'auto', 'centerline' or 'outline', got {config.trace!r}.")
+    if isinstance(config.threshold, str) and config.threshold != "auto":
+        raise ValueError(f"ImageConfig.threshold must be 'auto' or a number, got {config.threshold!r}.")
+    if not 0.0 <= config.margin < 0.5:
+        raise ValueError(f"ImageConfig.margin must be at least 0 and less than 0.5, got {config.margin!r}.")
 
-    if config is None:
-        config = ImageConfig()
+    gray = _to_gray(image)
+    height, width = gray.shape
+    scale = min(1.0, _LARGEST / max(height, width))
+    if scale < 1.0:
+        size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        gray = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
 
-    # Load image
-    gray_array, (width, height) = _load_image_to_array(image)
+    ink = _find_ink(gray, config.threshold, config.auto_foreground)
+    middle, shapes, thickness = _split(ink, config.trace)
+    tolerance = max(0.5, config.simplify_tolerance * scale)
+    shortest = max(config.min_contour_length * scale, 0.01 * max(gray.shape))
 
-    # Threshold to binary
-    binary = _threshold_image(
-        gray_array,
-        threshold=config.threshold,
-        auto_foreground=config.auto_foreground,
-    )
-
-    # Vectorize contours
-    contours = _vectorize_contours(binary, config.simplify_tolerance)
-
-    # Filter small contours (in pixel space)
-    contours = _filter_small_contours(
-        contours,
-        min_length=config.min_contour_length,
-        min_points=config.min_contour_points,
-    )
-
-    # Normalize to [0, 1]
-    contours = _normalize_coordinates(contours, width, height, config.margin)
-
-    # Optimize path order
+    # What counts is the length around it: a line has two sides.
+    lines = [
+        (points, closed) for points, closed in _outlines(shapes, tolerance)
+        if Stroke(points, closed).length() >= shortest and (not closed or len(points) >= config.min_contour_points)
+    ] + [
+        (points, closed) for points, closed in _center_lines(middle, thickness, tolerance)
+        if 2.0 * Stroke(points, closed).length() + 3.0 * _at(thickness, points[len(points) // 2]) >= shortest
+    ]
     if config.optimize_path_order:
-        contours = _optimize_path_order(contours)
+        lines = _in_drawing_order(lines)
+    if not lines:
+        return Sketch(source_size=(width, height))
 
-    # Convert to Sketch
-    strokes = [Stroke(points=points, closed=closed) for points, closed in contours]
-    return Sketch(strokes=strokes, source_size=(width, height))
+    # One scale for both directions, so that a circle stays a circle.
+    low, high = np.zeros(2), np.array([width, height]) * scale
+    if config.crop:
+        everything = np.vstack([points for points, _ in lines]) + 0.5
+        low, high = everything.min(axis=0), everything.max(axis=0)
+    share = (1.0 - 2.0 * config.margin) / max(float((high - low).max()), 1.0)
+    return Sketch(
+        strokes=[Stroke(0.5 + (points + 0.5 - (low + high) / 2.0) * share, closed) for points, closed in lines],
+        source_size=(width, height),
+    )

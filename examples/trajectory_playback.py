@@ -3,7 +3,7 @@
 From a picture to a drawing: compute an arm trajectory, save it, play it.
 
 Usage:
-    python trajectory_playback.py my_drawing.png             # compute and save only
+    python trajectory_playback.py my_drawing.png             # compute, save, and paint a preview
     python trajectory_playback.py my_drawing.png --play --host 172.26.34.149
     python trajectory_playback.py my_drawing.json --play     # play a saved one
     python trajectory_playback.py --play                     # no file: shake the head
@@ -30,21 +30,34 @@ def shake_head():
 
 
 def load(file):
-    """A saved trajectory as it is; a picture becomes one (takes a while)."""
+    """A saved trajectory as it is; a picture becomes one."""
     if file is None:
         return shake_head()
     if file.suffix == ".json":
         return Trajectory.from_json(file)
 
-    def show(done, total, reached):
-        print(f"\r  arm poses: {done} of {total}", end="", flush=True)
+    sketch = pib3.image_to_sketch(file)
+    preview = file.with_name(f"{file.stem}_preview.png")
+    sketch.to_image().save(preview)
+    print(f"{len(sketch)} strokes. {preview} shows what pib is going to draw.")
 
-    trajectory = pib3.generate_trajectory(file, progress_callback=show)
-    print()
+    trajectory = pib3.sketch_to_trajectory(sketch)
     target = file.with_suffix(".json")
     trajectory.to_json(target)
     print(f"saved as {target}")
     return trajectory
+
+
+def show_paper(trajectory):
+    """Where the sheet has to lie, in words. x counts backwards, y to pib's right."""
+    paper = trajectory.metadata.get("paper_config")
+    if paper is None:
+        return
+    ahead = -100 * (paper["start_x"] + paper["size"] / 2)
+    side = 100 * paper["center_y"]
+    print(f"Paper: {100 * paper['size']:.0f} x {100 * paper['size']:.0f} cm. Its middle is {ahead:.0f} cm in "
+          f"front of pib and {abs(side):.0f} cm to its {'left' if side < 0 else 'right'}, "
+          f"{100 * paper['height_z'] + 35.5:.0f} cm above the surface that pib stands on.")
 
 
 def main():
@@ -57,7 +70,8 @@ def main():
     args = parser.parse_args()
 
     trajectory = load(args.file)
-    print(trajectory, f"- {len(trajectory) / args.rate:.0f} s at {args.rate:g} per second")
+    print(trajectory, f"- {trajectory.duration(args.rate):.0f} s at {args.rate:g} per second")
+    show_paper(trajectory)
     if not args.play:
         return
 

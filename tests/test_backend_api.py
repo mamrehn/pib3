@@ -24,7 +24,6 @@ from pib3.backends.robot import (
     joint_trajectory_message,
     parse_robot_motor_config,
 )
-from pib3.image import _normalize_coordinates
 from pib3.safety import ESTOP_TOPIC, parse_estop_message
 from pib3.trajectory import _interpolate_stroke_points, _within_motor_limits, _wrap_angles
 from pib3.types import Stroke
@@ -412,14 +411,6 @@ def test_segmentation_results_are_detections():
     (det,) = receiver.get_detections(timeout=0)
     assert det.label == "cup"
     assert det.mask_rle == mask
-
-
-def test_wide_images_keep_their_proportions():
-    contour = np.array([[0.0, 0.0], [200.0, 100.0]])
-    ((pts, _),) = _normalize_coordinates([(contour, True)], 200, 100, margin=0.0)
-    width, height = pts[1] - pts[0]
-    assert width == pytest.approx(2 * height)
-    assert pts[:, 1].mean() == pytest.approx(0.5)            # centred
 
 
 def test_closed_strokes_are_closed():

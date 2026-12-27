@@ -1,58 +1,33 @@
-"""Trajectory generation via inverse kinematics for pib3 package."""
+"""Trajectories: joint angles over time, and how a drawing becomes one."""
 
 import json
 import logging
-from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from ._compat import ensure_numpy2_compat
 from .config import IKConfig, PaperConfig, TrajectoryConfig
-from .types import Sketch, Stroke
+from .kinematics import (
+    ARM_JOINTS,
+    DIRECTIONS,
+    WEBOTS_MIRRORED_JOINTS,
+    Tool,
+    _check_arm,
+    _hand,
+    _solve,
+    arm_limits,
+    hand_tool,
+    solve_path,
+)
+from .types import Joint, Sketch, Stroke
+
+if TYPE_CHECKING:
+    from .backends.base import RobotBackend
 
 logger = logging.getLogger(__name__)
-
-# Make sure numpy<2 attributes used by roboticstoolbox/spatialmath exist before
-# those libraries are (lazily) imported below, so trajectory generation works
-# under numpy >= 2.0.
-ensure_numpy2_compat()
-
-
-# Joint indices for left and right arms
-LEFT_ARM_JOINTS = {
-    'shoulder_vertical': 2,
-    'shoulder_horizontal': 3,
-    'upper_arm': 4,
-    'elbow': 5,
-    'forearm': 6,
-    'wrist': 7,
-}
-
-RIGHT_ARM_JOINTS = {
-    'shoulder_vertical': 19,
-    'shoulder_horizontal': 20,
-    'upper_arm': 21,
-    'elbow': 22,
-    'forearm': 23,
-    'wrist': 24,
-}
-
-# Left index finger joints (for kinematic chain)
-LEFT_FINGER_JOINTS = [11, 12]
-RIGHT_FINGER_JOINTS = [28, 29]
-
-# TCP link names for index finger drawing
-LEFT_TCP_LINK = 'urdf_finger_distal_2'
-RIGHT_TCP_LINK = 'urdf_finger_distal_7'
-
-# TCP link names for pencil grip drawing (palm-based)
-LEFT_TCP_LINK_PENCIL = 'urdf_palm_left'
-RIGHT_TCP_LINK_PENCIL = 'urdf_palm_right'
 
 # Motor name mapping for URDF joints to Webots/real robot motor names
 URDF_TO_MOTOR_NAME = {
@@ -102,96 +77,149 @@ URDF_TO_MOTOR_NAME = {
 
 @dataclass
 class Trajectory:
-    """Robot joint trajectory for executing a drawing.
+    """Joint angles over time: one row (waypoint) per time step.
 
-    Stores joint positions in canonical Webots motor radians.
+    Play it with ``robot.run_trajectory(trajectory)``, on the robot or in
+    Webots. Angles are radians.
 
     Attributes:
-        joint_names: Names of joints in order (36 for PIB).
-        waypoints: Array of shape (N, num_joints) with joint positions in radians.
-        metadata: Additional info (paper position, IK stats, etc.)
-        coordinate_frame: Frame the waypoints are stored in. Canonical is
-            "webots" (Webots motor radians); backends remap from this frame at
-            playback time (see RobotBackend._trajectory_to_backend_radians).
+        joint_names: The joint of each column.
+        waypoints: Array of shape (N, number of joints).
+        metadata: Additional information (place of the paper, reached points, ...).
+        coordinate_frame: Whose angles they are:
+
+            - ``"model"``: those of pib3's arm model, which every robot
+              converts to its own motors. Drawings are made this way, so the
+              same file plays in Webots and on the real robot.
+            - ``"robot"``: the numbers of the real robot's motors.
+            - ``"webots"`` (default): the numbers of the motors in Webots.
+              Attention with arms: the real robot gets the same numbers, but
+              its shoulders, upper arms and wrists turn the other way.
+
+            Fingers are converted in all cases (Webots counts them from open
+            to closed, the robot from closed to open).
     """
+
     joint_names: List[str]
     waypoints: np.ndarray
     metadata: dict = field(default_factory=dict)
-    # Literal default mirrors COORDINATE_FRAME (which is defined below as a
-    # class constant, so it can't be referenced here at field-definition time).
+    # The default mirrors COORDINATE_FRAME, which is defined below as a class
+    # constant and cannot be referenced here.
     coordinate_frame: str = "webots"
 
     # Constants
-    FORMAT_VERSION = "1.0"
+    FORMAT_VERSION = "1.1"          # 1.0 did not know the frame "model"
     UNIT = "radians"
-    COORDINATE_FRAME = "webots"  # Canonical format = Webots motor radians
+    COORDINATE_FRAME = "webots"
+    COORDINATE_FRAMES = ("model", "robot", "webots")
+
+    def __post_init__(self):
+        self.joint_names = [
+            name.value if isinstance(name, Joint) else str(name) for name in self.joint_names
+        ]
+        self.waypoints = np.asarray(self.waypoints, dtype=np.float64)
+        if self.waypoints.size == 0:
+            self.waypoints = self.waypoints.reshape(0, len(self.joint_names))
+        elif self.waypoints.ndim == 1 and len(self.waypoints) == len(self.joint_names):
+            self.waypoints = self.waypoints[np.newaxis]           # a single pose
+        if self.waypoints.ndim != 2 or self.waypoints.shape[1] != len(self.joint_names):
+            raise ValueError(
+                f"waypoints must have one row per time step and one column per joint "
+                f"({len(self.joint_names)}); got the shape {self.waypoints.shape}."
+            )
+        if self.coordinate_frame not in self.COORDINATE_FRAMES:
+            raise ValueError(
+                f"coordinate_frame must be one of {', '.join(self.COORDINATE_FRAMES)}; "
+                f"got {self.coordinate_frame!r}."
+            )
 
     def __repr__(self) -> str:
-        n_joints = len(self.joint_names)
-        n_waypoints = len(self.waypoints)
-        arm = self.metadata.get("arm", "?")
+        arm = self.metadata.get("arm")
         rate = self.metadata.get("success_rate")
-        rate_str = f", success={rate:.0%}" if rate is not None else ""
-        return f"Trajectory({n_waypoints} waypoints, {n_joints} joints, arm={arm}{rate_str})"
+        return (
+            f"Trajectory({len(self.waypoints)} waypoints, {len(self.joint_names)} joints"
+            + (f", arm={arm}" if arm else "")
+            + (f", success={rate:.0%}" if rate is not None else "")
+            + ")"
+        )
 
     def __len__(self) -> int:
         """Return number of waypoints."""
         return len(self.waypoints)
 
-    def __post_init__(self):
-        """Ensure waypoints is a numpy array."""
-        self.waypoints = np.asarray(self.waypoints, dtype=np.float64)
+    def duration(self, rate_hz: float = 20.0) -> float:
+        """Seconds that ``run_trajectory(..., rate_hz)`` needs for it."""
+        if not rate_hz > 0:
+            raise ValueError(f"rate_hz must be positive, got {rate_hz!r}")
+        return len(self.waypoints) / rate_hz
+
+    def hand_path(self, arm: Optional[str] = None, point: Optional[str] = None,
+                  pen_length: Optional[float] = None) -> np.ndarray:
+        """Where the hand goes: (N, 3) in mm from the middle of the torso.
+
+        x counts backwards, y to pib's right, z up. For a drawing this is the
+        tip that draws, so it can be looked at before the robot moves.
+
+        Args:
+            arm: ``"left"`` or ``"right"``; None: the arm of the drawing.
+            point: Point of the hand (see :func:`pib3.solve_ik`); None: the one
+                that the drawing was made for, else the index finger.
+            pen_length: Length in mm of a pen in the hand; None: as in the
+                drawing, or none.
+
+        Raises:
+            ValueError: if the trajectory does not move all six joints of an arm.
+        """
+        if arm is None:
+            complete = [side for side, names in ARM_JOINTS.items() if set(names) <= set(self.joint_names)]
+            arm = self.metadata.get("arm") or (complete[0] if complete else "left")
+        lacking = [name for name in ARM_JOINTS[_check_arm(arm)] if name not in self.joint_names]
+        if lacking:
+            raise ValueError(f"This trajectory does not move the whole {arm} arm; missing: {', '.join(lacking)}.")
+        if point is None:
+            point = self.metadata.get("grip_style", "index_finger")
+            if pen_length is None and self.metadata.get("pen_length") is not None:
+                pen_length = 1000.0 * self.metadata["pen_length"]
+        model = convert_waypoints(self.joint_names, self.waypoints, self.coordinate_frame, "model")
+        columns = [self.joint_names.index(name) for name in ARM_JOINTS[arm]]
+        return _hand(arm, model[:, columns], hand_tool(arm, point, pen_length))[0]
 
     def to_webots_format(self) -> np.ndarray:
-        """Convert waypoints to Webots motor positions (identity).
-
-        Waypoints are already in absolute radians.  Per-joint offsets from
-        the Webots starting position are applied by the backend, not here.
-        """
-        return self.waypoints
+        """The waypoints as angles of the motors in Webots (radians)."""
+        return convert_waypoints(self.joint_names, self.waypoints, self.coordinate_frame, "webots")
 
     def to_robot_format(self) -> np.ndarray:
-        """Convert waypoints to real robot format (centidegrees).
+        """The waypoints as angles of the real robot's motors (centidegrees).
 
-        Raw unit conversion only (radians → centidegrees). It does **not**
-        apply the per-backend joint-convention remap that finger joints need
-        (Webots vs real-robot finger sign/range differ). For correct playback
-        on the real robot use ``RealRobotBackend.run_trajectory(traj)``, which
-        remaps via ``_trajectory_to_backend_radians`` before sending.
+        ``robot.run_trajectory()`` does this by itself, and knows more: the
+        finger ranges and the directions of the robot it is connected to.
         """
-        return np.round(np.degrees(self.waypoints) * 100).astype(int)
+        angles = convert_waypoints(self.joint_names, self.waypoints, self.coordinate_frame, "robot")
+        return np.round(np.degrees(angles) * 100).astype(int)
 
     def to_json(self, path: Union[str, Path]) -> None:
-        """Save trajectory to JSON file with unit metadata."""
+        """Save the trajectory to a JSON file, for :meth:`from_json`."""
         data = {
             "format_version": self.FORMAT_VERSION,
             "unit": self.UNIT,
             "coordinate_frame": self.coordinate_frame,
             "joint_names": self.joint_names,
             "waypoints": self.waypoints.tolist(),
-            "metadata": {
-                **self.metadata,
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "offsets": {
-                    "description": "Canonical format is absolute radians. "
-                    "Per-joint offsets from Webots starting position are "
-                    "applied by the backend at playback time.",
-                },
-            },
+            "metadata": {**self.metadata, "created_at": datetime.now(timezone.utc).isoformat()},
         }
-        with open(path, 'w') as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
 
     @classmethod
     def from_json(cls, path: Union[str, Path]) -> "Trajectory":
-        """Load trajectory from JSON file.
+        """Load a trajectory from a JSON file.
 
-        Validates the file shape up front so a slightly malformed file fails
-        loudly (with a pointer to what's wrong) instead of silently degrading
-        downstream — e.g. a missing ``arm`` metadata field misrouting joints
-        in sequential-trajectory code.
+        Checks the file first, so a malformed one says what is wrong with it.
+
+        Raises:
+            ValueError: if the file does not hold a trajectory.
         """
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
 
         if not isinstance(data, dict):
@@ -200,9 +228,9 @@ class Trajectory:
                 f"got {type(data).__name__}."
             )
 
-        # Version guard — unknown future versions may carry incompatible fields.
-        version = data.get("format_version")
-        if version is not None and str(version) != cls.FORMAT_VERSION:
+        # Version guard: unknown future versions may carry incompatible fields.
+        version = str(data.get("format_version") or "1.0")
+        if version not in ("1.0", cls.FORMAT_VERSION):
             logger.warning(
                 f"Trajectory {path} was written with format_version={version!r}; "
                 f"this package expects {cls.FORMAT_VERSION!r}. Proceeding, but "
@@ -232,26 +260,6 @@ class Trajectory:
                 f"Trajectory file {path} is missing 'waypoints' (or legacy 'points')."
             )
 
-        try:
-            waypoints = np.asarray(raw_waypoints, dtype=np.float64)
-        except (TypeError, ValueError) as e:
-            raise ValueError(
-                f"Trajectory file {path}: 'waypoints' is not a numeric 2-D array ({e})."
-            ) from e
-
-        if waypoints.size == 0:
-            waypoints = waypoints.reshape(0, len(joint_names))
-        elif waypoints.ndim != 2:
-            raise ValueError(
-                f"Trajectory file {path}: 'waypoints' must be 2-D "
-                f"(N waypoints × M joints); got shape {waypoints.shape}."
-            )
-        elif waypoints.shape[1] != len(joint_names):
-            raise ValueError(
-                f"Trajectory file {path}: waypoint width {waypoints.shape[1]} "
-                f"does not match joint_names length {len(joint_names)}."
-            )
-
         metadata = data.get("metadata", {})
         if not isinstance(metadata, dict):
             raise ValueError(
@@ -259,33 +267,34 @@ class Trajectory:
                 f"got {type(metadata).__name__}."
             )
 
-        coordinate_frame = data.get("coordinate_frame", cls.COORDINATE_FRAME)
-
-        return cls(
-            joint_names=joint_names,
-            waypoints=waypoints,
-            metadata=metadata,
-            coordinate_frame=coordinate_frame,
-        )
+        try:
+            trajectory = cls(
+                joint_names=joint_names,
+                waypoints=raw_waypoints,
+                metadata=metadata,
+                coordinate_frame=data.get("coordinate_frame", cls.COORDINATE_FRAME),
+            )
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"Trajectory file {path}: {e}") from e
+        if version == "1.0" and metadata.get("source") == "pib3" and "tcp_link" in metadata:
+            trajectory = _upgrade_drawing(trajectory, path)
+        return trajectory
 
     def validate(self, backend: "RobotBackend") -> List[Dict]:
         """
         Check all waypoints against a backend's joint limits.
 
         Returns a list of violations. An empty list means the trajectory
-        is fully within limits and safe to execute.
+        is fully within limits.
 
         Args:
-            backend: A RobotBackend instance (WebotsBackend or RealRobotBackend)
-                whose joint limits will be used for validation.
+            backend: The robot (or simulator) whose joint limits count.
 
         Returns:
             List of dicts, each describing a violation:
             ``{"waypoint": int, "joint": str, "value": float,
-              "min": float, "max": float}``. ``value``/``min``/``max`` are in
-            the backend's own joint convention (i.e. the values that will
-            actually be commanded after the playback remap), not the canonical
-            trajectory frame.
+              "min": float, "max": float}``. The numbers are those that the
+            backend's motors would get, in radians.
 
         Examples:
             >>> traj = pib3.generate_trajectory("drawing.png")
@@ -299,149 +308,92 @@ class Trajectory:
             ...     else:
             ...         robot.run_trajectory(traj)
         """
-        limits = backend._get_joint_limits()
-        violations = []
-
-        # Validate the values that will actually be commanded: apply the same
-        # per-backend frame remap that run_trajectory uses, so finger joints
-        # (which differ between the canonical Webots frame and the real robot)
-        # are checked against the right convention.
-        backend_waypoints = backend._trajectory_to_backend_radians(
+        # Check the values that will actually be commanded.
+        commanded = backend._trajectory_to_backend_radians(
             self.joint_names, self.waypoints, source_frame=self.coordinate_frame
         )
-
+        violations = []
         for j, name in enumerate(self.joint_names):
-            joint_limits = limits.get(name)
-            if joint_limits is None:
+            bounds = backend._limits_for(name)
+            if bounds is None:
                 continue
-            min_rad = joint_limits.get("min")
-            max_rad = joint_limits.get("max")
-            if min_rad is None or max_rad is None:
-                continue
-
-            # Handle inverted ranges (e.g. Webots finger joints where min > max)
-            lo, hi = min(min_rad, max_rad), max(min_rad, max_rad)
-
-            col = backend_waypoints[:, j]
-            out_of_range = np.where((col < lo - 1e-6) | (col > hi + 1e-6))[0]
-            for wp_idx in out_of_range:
+            lo, hi = bounds
+            column = commanded[:, j]
+            for i in np.flatnonzero((column < lo - 1e-6) | (column > hi + 1e-6)):
                 violations.append({
-                    "waypoint": int(wp_idx),
+                    "waypoint": int(i),
                     "joint": name,
-                    "value": float(col[wp_idx]),
+                    "value": float(column[i]),
                     "min": lo,
                     "max": hi,
                 })
-
         return violations
 
 
-def _get_urdf_path() -> Path:
-    """Get path to bundled URDF file."""
-    return Path(__file__).parent / "resources" / "pib_model.urdf"
+def convert_waypoints(
+    joint_names: Sequence[str],
+    waypoints: np.ndarray,
+    source: str,
+    target: str,
+    target_limits: Optional[Mapping[str, Mapping[str, float]]] = None,
+    mirrored: Optional[FrozenSet[str]] = None,
+) -> np.ndarray:
+    """Waypoints of one ``coordinate_frame`` as angles of another.
 
+    Fingers keep how far they are open. Shoulders, upper arms and wrists turn
+    the other way in Webots than in the arm model. Only from ``"webots"`` to
+    ``"robot"`` the arms' angles are passed on as they are: every trajectory
+    made by hand is labelled ``"webots"``, and its numbers go to the motors.
 
-def _get_resources_path() -> Path:
-    """Get path to resources directory."""
-    return Path(__file__).parent / "resources"
-
-
-def _prepare_urdf_with_absolute_paths() -> Path:
+    Args:
+        joint_names: The joint of each column.
+        waypoints: Array (N, number of joints) in radians.
+        source: Frame of the waypoints: ``"model"``, ``"robot"`` or ``"webots"``.
+        target: Frame wanted.
+        target_limits: The target's joint ranges, if they are not pib3's own.
+        mirrored: Arm joints that the target counts the other way than the arm
+            model, if that is known better than by its name.
     """
-    Prepare URDF with absolute paths for mesh files.
+    from .backends.base import load_joint_limits
 
-    The bundled URDF uses relative paths (stl/filename.stl) which need to be
-    resolved to absolute paths for roboticstoolbox to load the meshes correctly.
+    def ranges(frame):
+        return load_joint_limits(f"joint_limits_{'webots' if frame == 'webots' else 'robot'}.yaml")
 
-    Returns:
-        Path to a temporary URDF file with absolute paths.
+    source_limits = ranges(source)
+    if target_limits is None:
+        target_limits = ranges(target)
+    if source == target or (source, target) == ("webots", "robot"):
+        mirrored = frozenset()
+    elif mirrored is None:
+        mirrored = WEBOTS_MIRRORED_JOINTS if "webots" in (source, target) else frozenset()
+    arm_joints = {name for names in ARM_JOINTS.values() for name in names}
+
+    out = np.array(waypoints, dtype=np.float64, copy=True)
+    for column, name in enumerate(joint_names):
+        if name in mirrored:
+            out[:, column] *= -1.0
+        elif name not in arm_joints:
+            a, b = source_limits.get(name) or {}, target_limits.get(name) or {}
+            low, high, to_low, to_high = a.get("min"), a.get("max"), b.get("min"), b.get("max")
+            if None in (low, high, to_low, to_high) or (low, high) == (to_low, to_high) or low == high:
+                continue
+            # Only fingers have different ranges: keep the opened share.
+            out[:, column] = to_low + (out[:, column] - low) / (high - low) * (to_high - to_low)
+    return out
+
+
+def _upgrade_drawing(trajectory: Trajectory, path) -> Trajectory:
+    """A drawing that pib3 computed before 0.4: label it as what it is.
+
+    Its arm angles are those of the arm model, but the file calls them
+    Webots angles; so Webots turned four of the six joints the wrong way.
     """
-    import tempfile
-    import re
-
-    urdf_path = _get_urdf_path()
-    resources_path = _get_resources_path()
-
-    # Read the URDF content
-    with open(urdf_path, 'r') as f:
-        urdf_content = f.read()
-
-    # Replace relative stl/ paths with absolute paths
-    # Match patterns like: filename="stl/urdf_body.stl"
-    def replace_mesh_path(match):
-        relative_path = match.group(1)
-        absolute_path = resources_path / relative_path
-        return f'filename="{absolute_path}"'
-
-    urdf_content = re.sub(
-        r'filename="(stl/[^"]+)"',
-        replace_mesh_path,
-        urdf_content
+    logger.warning(
+        "%s was made by an older pib3: its picture is mirrored, and the fingertip was assumed "
+        "18 cm away from where it is. Compute the drawing again from the picture.", path,
     )
-
-    # Write to a temporary file
-    temp_dir = tempfile.gettempdir()
-    temp_urdf = Path(temp_dir) / "pib_model_resolved.urdf"
-    with open(temp_urdf, 'w') as f:
-        f.write(urdf_content)
-
-    return temp_urdf
-
-
-def _rtb_call_with_np_disp(fn, *args, **kwargs):
-    """Call a roboticstoolbox function, retrying with the numpy-2 shim if needed.
-
-    Narrow dance: don't touch numpy unless the failure actually points at
-    a missing np.disp. If any AttributeError without 'disp' in the message
-    bubbles up, let it propagate.
-    """
-    try:
-        return fn(*args, **kwargs)
-    except AttributeError as e:
-        if "disp" not in str(e):
-            raise
-        ensure_numpy2_compat()
-        return fn(*args, **kwargs)
-
-
-@lru_cache(maxsize=1)
-def _load_robot():
-    """Load robot model from bundled URDF (memoized — parsed once per process)."""
-
-    def _attempt():
-        import roboticstoolbox as rtb
-        urdf_path = _get_urdf_path()
-        if not urdf_path.exists():
-            raise FileNotFoundError(f"URDF file not found: {urdf_path}")
-        resolved_urdf = _prepare_urdf_with_absolute_paths()
-        return rtb.ERobot.URDF(str(resolved_urdf))
-
-    try:
-        return _attempt()
-    except AttributeError as e:
-        # numpy 2.x dropped np.disp; rtb still references it.
-        if "disp" not in str(e):
-            raise
-        ensure_numpy2_compat()
-        return _attempt()
-    except ImportError:
-        raise ImportError(
-            "roboticstoolbox-python is required for trajectory generation. "
-            "Install with: pip install roboticstoolbox-python"
-        )
-
-
-def _get_joint_limits(robot) -> List[Tuple[float, float]]:
-    """Extract joint limits from robot model."""
-    limits = []
-    for link in robot.links:
-        if link.isjoint and link.jindex is not None:
-            qlim = link.qlim
-            if qlim is not None and len(qlim) == 2:
-                limits.append((qlim[0], qlim[1]))
-            else:
-                limits.append((-np.pi, np.pi))
-    return limits
+    fingers = convert_waypoints(trajectory.joint_names, trajectory.waypoints, "webots", "robot")
+    return replace(trajectory, waypoints=fingers, coordinate_frame="model")
 
 
 def _wrap_angles(q: np.ndarray) -> np.ndarray:
@@ -450,239 +402,108 @@ def _wrap_angles(q: np.ndarray) -> np.ndarray:
 
 
 def _within_motor_limits(q_arm: np.ndarray, motor_names: Sequence[str]) -> bool:
-    """Whether every arm angle is inside the motor limits of *both* backends.
+    """Whether every angle (radians) of an arm is one that its servo can reach."""
+    limits = arm_limits("left" if motor_names[0].endswith("left") else "right")
+    return bool(np.all((q_arm >= limits[0] - 1e-6) & (q_arm <= limits[1] + 1e-6)))
 
-    The IK falls back to attempts without joint limits. Those can return
-    angles the servos cannot reach (beyond +-90 deg, or past the elbow's
-    -45 deg stop). Such a "solution" would be clamped at playback and draw
-    in the wrong place, or drive a joint into its mechanical stop.
+
+# ==================== single targets ====================
+
+
+def _tool_from_offset(tool_offset) -> Tool:
+    """The SDK's tool (the middle of the hand) moved by ``tool_offset``.
+
+    ``tool_offset`` is an SE3 or three numbers, in meters, in the directions of
+    the SDK's tool.
     """
-    from .backends.base import load_joint_limits
-
-    for limits_file in ("joint_limits_webots.yaml", "joint_limits_robot.yaml"):
-        limits = load_joint_limits(limits_file)
-        for value, name in zip(q_arm, motor_names):
-            lim = limits.get(name) or {}
-            lo, hi = lim.get("min"), lim.get("max")
-            if lo is None or hi is None:
-                continue
-            lo, hi = min(lo, hi), max(lo, hi)
-            if value < lo - 1e-6 or value > hi + 1e-6:
-                return False
-    return True
-
-
-def _solve_ik_point(
-    target_pos: np.ndarray,
-    q_init: np.ndarray,
-    tool_offset,
-    arm_joint_indices: List[int],
-    config: IKConfig,
-    target_orientation: Optional[np.ndarray] = None,
-    orientation_weight: float = 0.5,
-) -> Tuple[np.ndarray, bool]:
-    """
-    Solve IK using roboticstoolbox's ikine_LM() with the expert DH model.
-
-    The DH model carries the calibrated ``base`` (torso → shoulder) and ``tool``
-    transforms, exactly like the expert pib_DH.py / pib-sdk. The target is given
-    in the **torso frame, in meters**, converted to mm; ``ikine_LM`` applies the
-    base internally. The returned joint coordinates are in the motor convention
-    (DH degrees map directly to motor commands).
-
-    Only the 6 arm joints are IK degrees of freedom. Finger joints stay fixed at
-    the grip pose set by ``_set_initial_arm_pose``.
-
-    Args:
-        target_pos: Target position [x, y, z] in meters, **torso frame**.
-        q_init: Full joint configuration (used for warm start + finger pose).
-        tool_offset: Extra drawing-tool offset (SE3, meters) from the standard
-            tooltip; composed onto the calibrated tool inside get_dh_robot.
-        arm_joint_indices: Indices of the arm joints to actuate within q_init.
-        config: IK configuration.
-        target_orientation: Optional target orientation as rotation matrix (3x3).
-        orientation_weight: Weight for orientation error (0-1).
-
-    Returns:
-        (q_solution, success)
-    """
-    from spatialmath import SE3
-
-    from .dh_model import get_dh_robot
-
-    # Determine which arm based on joint indices
-    arm = "left" if arm_joint_indices[0] < 10 else "right"
-    motor_names = [URDF_TO_MOTOR_NAME[idx] for idx in arm_joint_indices]
-
-    # Target in torso frame, meters → mm (the frame the DH base is defined in).
-    target_mm = np.array(target_pos, dtype=float) * 1000.0
-
-    # Calibrated DH robot (with base + tool).
-    dh_robot = get_dh_robot(arm, tool_offset)
-
-    # Build target SE3 and mask for ikine_LM
-    use_orientation = target_orientation is not None and orientation_weight > 0
-    if use_orientation:
-        target_se3 = SE3.Rt(target_orientation, target_mm)
-        mask = [1, 1, 1, 1, 1, 1]
-    else:
-        # Position-only IK (most common for drawing)
-        target_se3 = SE3(target_mm)
-        mask = [1, 1, 1, 0, 0, 0]
-
-    # Extract initial guess from current arm configuration (warm start). This
-    # is DH-space after the first successful solve and only URDF-space for the
-    # very first cold point.
-    q0 = np.array([q_init[idx] for idx in arm_joint_indices])
-
-    tol_mm = max(config.tolerance * 1000.0, 1e-9)  # convert m tolerance to mm
-
-    # Layered attempts — first success wins. Each later step relaxes a
-    # constraint that commonly makes ikine_LM report failure for a pose that is
-    # actually reachable:
-    #   1. warm start, respect joint limits   (the original behaviour)
-    #   2. warm start, ignore joint limits    (the conservative DH qlim — wrist
-    #      ±45°, elbow −45..90° — can block poses the hardware can reach)
-    #   3. random restarts, respect limits    (escape a bad warm-start basin)
-    #   4. random restarts, ignore limits     (last resort)
-    # ikine_LM already does up to ``slimit`` random restarts internally; the
-    # explicit q0=None attempts add restarts that don't start from the warm seed.
-    attempts = (
-        {"q0": q0, "joint_limits": True},
-        {"q0": q0, "joint_limits": False},
-        {"q0": None, "joint_limits": True},
-        {"q0": None, "joint_limits": False},
-    )
-
-    for kw in attempts:
-        try:
-            sol = _rtb_call_with_np_disp(
-                dh_robot.ikine_LM,
-                target_se3,
-                mask=mask,
-                tol=tol_mm,
-                ilimit=config.max_iterations,
-                slimit=config.slimit,
-                **kw,
-            )
-        except Exception as e:
-            logger.warning(f"IK solver exception for target {target_pos}: {e}")
-            continue
-
-        if getattr(sol, "success", False):
-            q_arm = _wrap_angles(sol.q)
-            if not _within_motor_limits(q_arm, motor_names):
-                continue
-            # Build full configuration with DH solution
-            q_solution = q_init.copy()
-            for i, idx in enumerate(arm_joint_indices):
-                q_solution[idx] = q_arm[i]
-            return q_solution, True
-
-    return q_init, False
+    offset = np.asarray(getattr(tool_offset, "t", tool_offset), dtype=float).reshape(-1)
+    if offset.shape != (3,):
+        raise ValueError("tool_offset must be an SE3 or three numbers [x, y, z] in meters.")
+    x, y, z = 1000.0 * offset
+    return Tool((-z, -x, y - 42.3), (0.0, 0.0, -1.0))
 
 
 def verify_ik(
     arm: str,
     xyz_mm: Sequence[float],
-    tool_offset=None,
+    tool_offset: Any = None,
     config: Optional[IKConfig] = None,
 ) -> Tuple[Optional[np.ndarray], float, bool]:
-    """Offline IK self-check: solve a torso-frame target, then FK the result.
+    """Can the hand reach this place? The short form of :func:`pib3.solve_ik`.
 
-    Pure software round-trip — **no robot/hardware involved**. Use it (with
-    roboticstoolbox installed) to confirm the IK is self-consistent and matches
-    the expert SDK before driving real motors. The returned joint degrees should
-    match ``pib_sdk.kinematics.ik(arm, xyz=xyz_mm)`` for the same target.
+    Nothing moves. :func:`pib3.solve_ik` also says why a place cannot be
+    reached, and where the finger points then.
 
     Args:
-        arm: "left" or "right".
-        xyz_mm: Target [x, y, z] in millimetres, **torso frame** (same frame the
-            expert ``ik()`` uses, e.g. ``[150, 0, 350]``).
-        tool_offset: Optional extra drawing-tool offset (SE3, meters). Defaults
-            to the index-finger offset.
+        arm: ``"left"`` or ``"right"``.
+        xyz_mm: Target ``[x, y, z]`` in millimetres from the middle of the
+            torso (the frame of the pib SDK): x backwards, y to pib's right,
+            z up.
+        tool_offset: Another point of the hand: its distance from the SDK's
+            tool point, in meters (an SE3 or three numbers). ``(0, 0, 0)``
+            asks for the same point as ``pib_sdk.kinematics.ik``. None: the
+            tip of the index finger, or of the pencil if ``config`` says so.
         config: Optional IKConfig (its ``arm`` is overridden by ``arm``).
 
     Returns:
         (q_deg, position_error_mm, success). ``q_deg`` is the 6 arm-joint angles
-        in degrees (= motor commands), or None on failure. ``position_error_mm``
-        is the FK round-trip error (how far the solved pose lands from target).
+        in degrees as the arm model counts, shoulder first, or None on failure.
+        ``position_error_mm`` is how far the hand would be from the target;
+        infinite on failure.
 
     Examples:
-        >>> from pib3.trajectory import verify_ik
-        >>> q_deg, err_mm, ok = verify_ik("left", [150, 0, 350])
+        >>> from pib3 import verify_ik
+        >>> q_deg, err_mm, ok = verify_ik("left", [-300, -200, 400])
         >>> print(ok, round(err_mm, 3), q_deg)
     """
-    import spatialmath as sm
-
-    from .dh_model import get_dh_robot
-
     if config is None:
         config = IKConfig(arm=arm)
     if tool_offset is None:
-        tool_offset = sm.SE3(0, 0.027, 0)
-
-    arm_joint_indices = list(
-        (LEFT_ARM_JOINTS if arm == "left" else RIGHT_ARM_JOINTS).values()
-    )
-    n_joints = max(URDF_TO_MOTOR_NAME) + 1
-    q_init = _set_initial_arm_pose(np.zeros(n_joints), arm, config.grip_style)
-
-    target_mm = np.asarray(xyz_mm, dtype=float)
-    q_sol, ok = _solve_ik_point(
-        target_mm / 1000.0, q_init, tool_offset, arm_joint_indices, config
-    )
-    if not ok:
+        tool = hand_tool(arm, config.grip_style, _in_mm(config.pen_length))
+    else:
+        tool = _tool_from_offset(tool_offset)
+        hand_tool(arm)                                   # a wrong arm gets its message
+    target = np.asarray(xyz_mm, dtype=float).reshape(-1)
+    if target.shape != (3,) or not np.isfinite(target).all():
+        raise ValueError(f"xyz_mm must be three numbers [x, y, z], got {xyz_mm!r}.")
+    solution = _solve(arm, target, tool, tolerance_mm=1000.0 * config.tolerance)
+    if not solution:
         return None, float("inf"), False
-
-    q_arm = np.array([q_sol[idx] for idx in arm_joint_indices])
-    dh_robot = get_dh_robot(arm, tool_offset)
-    T = dh_robot.fkine(q_arm)
-    if isinstance(T, np.ndarray):
-        T = sm.SE3(T)
-    reached_mm = np.array(T.t).flatten()
-    error_mm = float(np.linalg.norm(reached_mm - target_mm))
-    return np.degrees(q_arm), error_mm, True
+    return solution.angles_deg, solution.error_mm, True
 
 
-def _interpolate_failed_points(
-    q_traj: List[np.ndarray],
-    success_flags: List[bool],
-) -> np.ndarray:
-    """Interpolate joint values for failed IK points."""
-    n = len(q_traj)
-    if n == 0:
-        return np.array(q_traj)
+def _in_mm(meters: Optional[float]) -> Optional[float]:
+    return None if meters is None else 1000.0 * meters
 
-    q_array = np.array(q_traj)
 
-    i = 0
-    while i < n:
-        if not success_flags[i]:
-            fail_start = i
-            fail_end = i
-            while fail_end < n and not success_flags[fail_end]:
-                fail_end += 1
+# ==================== drawings ====================
 
-            q_before = q_array[fail_start - 1] if fail_start > 0 else None
-            q_after = q_array[fail_end] if fail_end < n else None
+# Where the paper lies if nobody says it, by how high it lies: (height, x, y)
+# of its middle in mm, for the left arm. With the index finger the forearm must
+# come from above, which works best beside pib; a fist with a pencil writes in
+# front of the chest. The finger or pencil is as steep there as it can be.
+_PAPER_PLACES = {
+    "index_finger": ((0, -200, -340), (100, -200, -400), (200, -220, -440), (300, -340, -400), (400, -380, -320)),
+    "pencil_grip": ((100, -250, -170), (200, -260, -140), (300, -320, -160), (365, -340, -180), (450, -380, -220)),
+}
+_PAPER_HEIGHT = 0.2
 
-            if q_before is not None and q_after is not None:
-                for j in range(fail_start, fail_end):
-                    t = (j - fail_start + 1) / (fail_end - fail_start + 1)
-                    q_array[j] = (1 - t) * q_before + t * q_after
-            elif q_before is not None:
-                for j in range(fail_start, fail_end):
-                    q_array[j] = q_before
-            elif q_after is not None:
-                for j in range(fail_start, fail_end):
-                    q_array[j] = q_after
+# The fingers while drawing, in percent open.
+_GRIPS = {
+    "index_finger": {"index": 100.0, "thumb_opposition": 0.0, "other": 0.0},
+    "pencil_grip": {"index": 36.0, "thumb_opposition": 36.0, "other": 36.0},     # closed around the pencil
+}
 
-            i = fail_end
-        else:
-            i += 1
 
-    return q_array
+def _place_paper(paper: PaperConfig, arm: str, grip_style: str) -> PaperConfig:
+    """The paper with a place for everything that the configuration leaves open."""
+    height = _PAPER_HEIGHT if paper.height_z is None else paper.height_z
+    heights, xs, ys = np.array(_PAPER_PLACES[grip_style], dtype=float).T / 1000.0
+    start_x = float(np.interp(height, heights, xs)) - paper.size / 2.0 if paper.start_x is None else paper.start_x
+    center_y = paper.center_y
+    if center_y is None:
+        center_y = float(np.interp(height, heights, ys)) * (1.0 if arm == "left" else -1.0)
+    return replace(paper, start_x=start_x, center_y=center_y, height_z=height)
 
 
 def _map_to_3d(
@@ -690,18 +511,17 @@ def _map_to_3d(
     v: float,
     paper: PaperConfig,
 ) -> Tuple[float, float, float]:
-    """Map normalized (u, v) to 3D world coordinates."""
-    scaled_size = paper.size * paper.drawing_scale
-    offset = (paper.size - scaled_size) / 2.0
+    """Where a point (u, v) of the picture lies on the paper: x, y, z in meters.
 
-    x_paper = u * scaled_size + offset
-    y_paper = v * scaled_size + offset
-
-    world_x = paper.start_x + paper.size - y_paper
-    world_y = (paper.center_y - paper.size / 2.0) + x_paper
-    world_z = paper.height_z
-
-    return world_x, world_y, world_z
+    The top of the picture (v = 0) is the edge far from pib, its left side is
+    on pib's left: pib sees its drawing upright.
+    """
+    right, down = (u - 0.5) * paper.size * paper.drawing_scale, (v - 0.5) * paper.size * paper.drawing_scale
+    turn = np.radians(paper.rotation)
+    if turn:
+        right, down = (right * np.cos(turn) + down * np.sin(turn), down * np.cos(turn) - right * np.sin(turn))
+    # x counts backwards: the far edge has the smallest x.
+    return paper.start_x + paper.size / 2.0 + down, paper.center_y + right, paper.height_z
 
 
 def _interpolate_stroke_points(
@@ -735,74 +555,86 @@ def _interpolate_stroke_points(
     return path
 
 
-def _set_initial_arm_pose(
-    q: np.ndarray,
-    arm: str = "left",
-    grip_style: str = "index_finger",
-) -> np.ndarray:
-    """Set initial arm pose for drawing.
+def _pen_path(sketch: Sketch, config: TrajectoryConfig, paper: PaperConfig) -> np.ndarray:
+    """The way of the tip (N, 3) in meters: down onto the paper, along a stroke, up, over."""
+    travel = 0.005                  # a step in the air is longer than one on the paper
+    rest = 4                        # the arm lags behind: wait until the tip is on the paper
 
-    Args:
-        q: Joint configuration array to modify.
-        arm: Which arm to use ("left" or "right").
-        grip_style: Drawing grip style ("index_finger" or "pencil_grip").
+    def between(a, b):
+        steps = max(1, int(np.ceil(np.linalg.norm(b - a) / travel)))
+        return [a + (b - a) * k / steps for k in range(1, steps + 1)]
 
-    Returns:
-        Modified joint configuration array.
-    """
-    arm_joints = LEFT_ARM_JOINTS if arm == "left" else RIGHT_ARM_JOINTS
+    lift = np.array([0.0, 0.0, paper.lift_height])
+    path: List[np.ndarray] = []
+    for stroke in sketch.strokes:
+        dense = _interpolate_stroke_points(stroke, config.point_density)
+        if not dense:
+            continue
+        line = [np.array(_map_to_3d(u, v, paper)) for u, v in dense]
+        path += between(path[-1], line[0] + lift) if path else [line[0] + lift]
+        if paper.lift_height > 0:
+            path += [path[-1]] * rest + between(path[-1], line[0]) + [line[0]] * rest
+        path += line
+        if paper.lift_height > 0:
+            path += [line[-1]] * rest + between(line[-1], line[-1] + lift)
+    return np.array(path).reshape(-1, 3)
 
-    # Neutral mid-range pose with all joints at ~1.0 rad for maximum flexibility
-    q[arm_joints['shoulder_vertical']] = 1.0
-    q[arm_joints['shoulder_horizontal']] = 0.0
-    q[arm_joints['upper_arm']] = 0.0
-    q[arm_joints['elbow']] = 1.0
-    q[arm_joints['wrist']] = 1.0
 
-    # Forearm rotation sets wrist orientation:
-    # - index_finger: horizontal wrist (0.0)
-    # - pencil_grip: vertical wrist (π/2)
-    if grip_style == "pencil_grip":
-        q[arm_joints['forearm']] = np.pi / 2
-    else:
-        q[arm_joints['forearm']] = 0.0
+def _start_angles(initial_q, arm: str) -> Optional[np.ndarray]:
+    """The six arm angles (radians) that ``initial_q`` means, or None."""
+    names = ARM_JOINTS[arm]
+    if initial_q is None:
+        return None
+    if isinstance(initial_q, Trajectory):
+        if not len(initial_q):
+            return None
+        last = convert_waypoints(initial_q.joint_names, initial_q.waypoints[-1:],
+                                 initial_q.coordinate_frame, "model")[0]
+        initial_q = dict(zip(initial_q.joint_names, last))
+    if isinstance(initial_q, Mapping):
+        given = {(k.value if isinstance(k, Joint) else k): v for k, v in initial_q.items()}
+        if not all(name in given for name in names):
+            return None                     # e.g. the drawing before was one of the other arm
+        return np.array([float(given[name]) for name in names])
+    array = np.asarray(initial_q, dtype=np.float64)
+    if array.shape != (len(URDF_TO_MOTOR_NAME),):
+        raise ValueError(
+            f"initial_q array has the shape {array.shape}, expected "
+            f"({len(URDF_TO_MOTOR_NAME)},); a dict by joint name is easier."
+        )
+    first = {name: i for i, name in sorted(URDF_TO_MOTOR_NAME.items(), reverse=True)}
+    return array[[first[name] for name in names]]
 
-    if grip_style == "pencil_grip":
-        # Pencil grip: all fingers curled in power grip (thumb over fingers)
-        if arm == "left":
-            # Thumb wrapped over
-            q[8] = 1.0   # thumb_left_opposition
-            q[9] = 1.0   # thumb_left_stretch (proximal)
-            q[10] = 1.0  # thumb_left_stretch (distal)
-            # All fingers curled
-            for idx in [11, 12, 13, 14, 15, 16, 17, 18]:
-                q[idx] = 1.0
-        else:
-            # Right hand
-            q[25] = 1.0  # thumb_right_opposition
-            q[26] = 1.0  # thumb_right_stretch (proximal)
-            q[27] = 1.0  # thumb_right_stretch (distal)
-            for idx in [28, 29, 30, 31, 32, 33, 34, 35]:
-                q[idx] = 1.0
-    else:
-        # Index finger drawing: extend index, curl others
-        if arm == "left":
-            # Thumb partially bent
-            q[8] = 0.5
-            q[9] = 1.0
-            q[10] = 1.0
-            # Middle, ring, pinky curled
-            for idx in [13, 14, 15, 16, 17, 18]:
-                q[idx] = 1.0
-        else:
-            # Right hand fingers
-            q[25] = 0.5
-            q[26] = 1.0
-            q[27] = 1.0
-            for idx in [30, 31, 32, 33, 34, 35]:
-                q[idx] = 1.0
 
-    return q
+def _hand_pose(arm: str, grip_style: str) -> Dict[str, float]:
+    """The fingers while drawing, in radians as the real robot counts them."""
+    grip = _GRIPS[grip_style]
+    share = {
+        f"thumb_{arm}_opposition": grip["thumb_opposition"],
+        f"thumb_{arm}_stretch": grip["other"],
+        f"index_{arm}_stretch": grip["index"],
+        f"middle_{arm}_stretch": grip["other"],
+        f"ring_{arm}_stretch": grip["other"],
+        f"pinky_{arm}_stretch": grip["other"],
+    }
+    return {name: float(np.pi * (percent / 100.0 - 0.5)) for name, percent in share.items()}
+
+
+def _check_drawing_config(config: TrajectoryConfig) -> None:
+    paper, ik = config.paper, config.ik
+    if ik.arm not in ARM_JOINTS:
+        raise ValueError(f"IKConfig.arm must be 'left' or 'right', got {ik.arm!r}.")
+    if ik.grip_style not in _GRIPS:
+        raise ValueError(f"IKConfig.grip_style must be one of {', '.join(_GRIPS)}; got {ik.grip_style!r}.")
+    for name, value, low, high in (
+        ("PaperConfig.size", paper.size, 0.0, 2.0),
+        ("PaperConfig.drawing_scale", paper.drawing_scale, 0.0, 1.0),
+        ("TrajectoryConfig.point_density", config.point_density, 0.0, 1.0),
+    ):
+        if not low < value <= high:
+            raise ValueError(f"{name} must be more than {low:g} and at most {high:g}, got {value!r}.")
+    if not 0.0 <= paper.lift_height <= 1.0:
+        raise ValueError(f"PaperConfig.lift_height must be between 0 and 1 (meters), got {paper.lift_height!r}.")
 
 
 def sketch_to_trajectory(
@@ -812,28 +644,30 @@ def sketch_to_trajectory(
     initial_q: Optional[Union[np.ndarray, Dict[str, float], "Trajectory"]] = None,
 ) -> Trajectory:
     """
-    Convert a Sketch to a robot Trajectory using inverse kinematics.
+    Turn strokes into the movement of an arm that draws them.
+
+    The tip of the index finger (or of a pencil in the fist, see
+    :class:`~pib3.IKConfig`) follows the strokes on a sheet of paper, points
+    down as far as the arm can, and is lifted between strokes. The top of the
+    picture is the edge of the paper that is far from pib.
 
     Args:
-        sketch: Sketch object containing strokes to draw.
-        config: Trajectory configuration. Uses defaults if None.
-        progress_callback: Optional callback(current_point, total_points, success).
-        initial_q: Initial joint configuration to start IK solving from.
-            Can be one of:
-            - numpy array of shape (n_joints,) with joint positions in radians
-            - dict mapping joint names to positions in radians
-            - Trajectory object (uses last waypoint)
-            - None (default): use fixed initial pose for drawing
-
-            This allows sequential trajectory execution where each new
-            trajectory starts from the end position of the previous one.
+        sketch: The strokes, for example from :func:`~pib3.image_to_sketch`.
+        config: Paper, arm and pen settings. None: the defaults.
+        progress_callback: Called after each computed arm pose with
+            ``(done, total, reached)``.
+        initial_q: Where the arm is before, so that it begins close to there:
+            the trajectory drawn before, a dict of joint angles in radians
+            (``robot.get_joints(unit="rad")`` of the real robot), or an array
+            with all 36 joints of the 3D model. None: the most comfortable pose.
 
     Returns:
-        Trajectory object with joint positions for each waypoint.
+        Trajectory for one arm and its hand. ``metadata["paper_config"]`` says
+        where the paper has to lie, in meters from the middle of the torso.
 
     Raises:
-        ImportError: If roboticstoolbox is not installed.
-        RuntimeError: If no IK solutions are found.
+        ValueError: if the sketch is empty or the configuration is invalid.
+        RuntimeError: if the arm reaches no point of the drawing.
 
     Examples:
         >>> from pib3 import image_to_sketch, sketch_to_trajectory
@@ -841,230 +675,73 @@ def sketch_to_trajectory(
         >>> trajectory = sketch_to_trajectory(sketch)
         >>> trajectory.to_json("output.json")
 
-        >>> # Sequential trajectories
-        >>> traj1 = sketch_to_trajectory(sketch1)
-        >>> traj2 = sketch_to_trajectory(sketch2, initial_q=traj1)  # Start from traj1 end
+        >>> # One drawing after the other
+        >>> first = sketch_to_trajectory(sketch1)
+        >>> second = sketch_to_trajectory(sketch2, initial_q=first)
     """
-    import spatialmath as sm
-
-    from .dh_model import get_dh_robot
-
     if config is None:
         config = TrajectoryConfig()
+    _check_drawing_config(config)
+    if not sketch.total_points():
+        raise ValueError(
+            "There is nothing to draw: the sketch has no strokes. If it comes from a picture, "
+            "look at ImageConfig: threshold, min_contour_length and min_contour_points decide "
+            "what counts as a line."
+        )
+    arm, grip_style = config.ik.arm, config.ik.grip_style
+    paper = _place_paper(config.paper, arm, grip_style)
+    path = _pen_path(sketch, config, paper)
+    total = len(path)
 
-    # Determine arm configuration
-    arm = config.ik.arm
-    grip_style = config.ik.grip_style
+    def progress(done: int, ok: bool) -> None:
+        if progress_callback:
+            progress_callback(done, total, ok)
 
-    if arm == "left":
-        arm_joints = LEFT_ARM_JOINTS
-        tcp_link_finger = LEFT_TCP_LINK
-        tcp_link_pencil = LEFT_TCP_LINK_PENCIL
-    else:
-        arm_joints = RIGHT_ARM_JOINTS
-        tcp_link_finger = RIGHT_TCP_LINK
-        tcp_link_pencil = RIGHT_TCP_LINK_PENCIL
-
-    arm_joint_indices = list(arm_joints.values())
-    n_joints = max(URDF_TO_MOTOR_NAME) + 1
-
-    # Drawing tool offset (extra finger/pencil tip offset from the standard
-    # tooltip). Only the 6 arm joints are IK degrees of freedom; finger joints
-    # stay fixed at the grip pose set by _set_initial_arm_pose. The DH model
-    # carries the calibrated base + tool; tool_offset is composed onto the tool.
-    if grip_style == "pencil_grip":
-        tcp_link = tcp_link_pencil
-        tool_offset = sm.SE3(0.04, -0.06, 0)  # 40mm forward, 60mm toward pinky
-    else:
-        # Index finger drawing: use finger tip as TCP
-        tcp_link = tcp_link_finger
-        tool_offset = sm.SE3(0, 0.027, 0)  # 27mm in Y (finger tip direction)
-
-    # Calibrated DH model (base + tool) — used for IK and the paper anchor.
-    dh_robot = get_dh_robot(arm, tool_offset)
-
-    # Initialize full joint configuration: arm slots are the IK warm start,
-    # finger slots hold the fixed grip pose.
-    if initial_q is not None:
-        # Use provided initial configuration
-        if isinstance(initial_q, Trajectory):
-            # Expand trajectory back to full robot configuration by mapping
-            # each motor name to all URDF indices that share that name
-            # (e.g. 'index_left_stretch' drives URDF indices 11 and 12).
-            q_current = _set_initial_arm_pose(np.zeros(n_joints), arm, grip_style)
-            last_wp = initial_q.waypoints[-1]
-            motor_to_indices: Dict[str, List[int]] = {}
-            for idx, name in URDF_TO_MOTOR_NAME.items():
-                motor_to_indices.setdefault(name, []).append(idx)
-            for j, name in enumerate(initial_q.joint_names):
-                if j >= len(last_wp):
-                    break
-                for urdf_idx in motor_to_indices.get(name, []):
-                    q_current[urdf_idx] = last_wp[j]
-        elif isinstance(initial_q, dict):
-            # Convert dict of joint names to array.
-            # Build a mapping from motor name -> list of URDF indices, because
-            # coupled finger joints share the same motor name for both proximal
-            # and distal URDF joints (e.g. indices 11 & 12 are both
-            # "index_left_stretch") and both must be set to the same value.
-            q_current = _set_initial_arm_pose(np.zeros(n_joints), arm, grip_style)
-            joint_name_to_indices: Dict[str, List[int]] = {}
-            for idx, name in URDF_TO_MOTOR_NAME.items():
-                joint_name_to_indices.setdefault(name, []).append(idx)
-            for name, value in initial_q.items():
-                if name in joint_name_to_indices:
-                    for idx in joint_name_to_indices[name]:
-                        q_current[idx] = value
-        else:
-            # Assume numpy array (full robot configuration)
-            q_current = np.asarray(initial_q, dtype=np.float64).copy()
-            if q_current.shape[0] != n_joints:
-                raise ValueError(
-                    f"initial_q array has {q_current.shape[0]} elements, "
-                    f"expected {n_joints}"
-                )
-    else:
-        # Default: start from fixed initial pose
-        q_current = _set_initial_arm_pose(np.zeros(n_joints), arm, grip_style)
-
-    # Paper geometry is expressed in the torso frame (meters), matching the DH
-    # base. Auto-place any unspecified field around a reachable anchor — the FK
-    # of the workspace-middle joint configuration — so the paper centre is
-    # reachable by construction. Tune PaperConfig on hardware for the real
-    # drawing surface.
-    qmid = np.array([
-        0.5 * (lk.qlim[0] + lk.qlim[1]) if lk.qlim is not None else 0.0
-        for lk in dh_robot.links
-    ])
-    T_anchor = dh_robot.fkine(qmid)
-    if isinstance(T_anchor, np.ndarray):
-        T_anchor = sm.SE3(T_anchor)
-    anchor_m = np.array(T_anchor.t).flatten() / 1000.0  # mm -> m (torso frame)
-
-    # Work on a copy of the paper config to avoid mutating the caller's config
-    paper = deepcopy(config.paper)
-    if paper.height_z is None:
-        paper.height_z = float(anchor_m[2])
-    if paper.center_y is None:
-        paper.center_y = float(anchor_m[1])
-    if paper.start_x is None:
-        paper.start_x = float(anchor_m[0] - paper.size / 2.0)
-
-    # Generate 3D trajectory points
-    trajectory_3d = []
-    for stroke in sketch.strokes:
-        dense_points = _interpolate_stroke_points(stroke, config.point_density)
-        if not dense_points:
-            continue
-
-        # Lift before stroke
-        u0, v0 = dense_points[0]
-        x, y, z = _map_to_3d(u0, v0, paper)
-        trajectory_3d.append((x, y, z + paper.lift_height, True))
-
-        # Draw stroke
-        for u, v in dense_points:
-            x, y, z = _map_to_3d(u, v, paper)
-            trajectory_3d.append((x, y, z, False))
-
-        # Lift after stroke
-        u_end, v_end = dense_points[-1]
-        x, y, z = _map_to_3d(u_end, v_end, paper)
-        trajectory_3d.append((x, y, z + paper.lift_height, True))
-
-    # Solve IK
-    q_traj = []
-    success_flags = []
-    success_count = 0
-    fail_count = 0
-    total_points = len(trajectory_3d)
-
-    # Orientation constraints
-    # For drawing on paper, position accuracy is most important
-    # Both grip styles use position-only IK for maximum robustness
-    target_orientation = None
-    orientation_weight = 0.0
-
-    for i, (x, y, z, is_lift) in enumerate(trajectory_3d):
-        q_sol, success = _solve_ik_point(
-            np.array([x, y, z]),
-            q_current,
-            tool_offset,
-            arm_joint_indices,
-            config.ik,
-            target_orientation=target_orientation,
-            orientation_weight=orientation_weight,
+    q, reached = solve_path(
+        arm, 1000.0 * path, hand_tool(arm, grip_style, _in_mm(config.ik.pen_length)),
+        pointing=np.array(DIRECTIONS["down"]),
+        start=_start_angles(initial_q, arm),
+        tolerance_mm=1000.0 * config.ik.tolerance,
+        progress=progress,
+    )
+    count = int(reached.sum())
+    place = (f"start_x={paper.start_x:.3f}, center_y={paper.center_y:.3f}, height_z={paper.height_z:.3f}, "
+             f"size={paper.size:.3f}")
+    if not count:
+        raise RuntimeError(
+            f"The {arm} arm reaches no point of the drawing. The paper is out of its reach: {place} "
+            "(meters from the middle of the torso; x counts backwards, so in front of pib it is "
+            "negative). Leave start_x and center_y at None to let pib3 choose the place."
+        )
+    if count < total:
+        logger.warning(
+            "%d of %d points of the drawing are out of the %s arm's reach; the pen goes as close as "
+            "it can. The paper: %s. A smaller size or another place helps.",
+            total - count, total, arm, place,
         )
 
-        if success:
-            q_current = q_sol
-            success_count += 1
-        else:
-            fail_count += 1
-
-        q_traj.append(q_current.copy())
-        success_flags.append(success)
-
-        if progress_callback:
-            progress_callback(i + 1, total_points, success)
-
-    if success_count == 0:
-        raise RuntimeError("No successful IK solutions found. Check paper position and robot reach.")
-
-    # Interpolate failed points
-    if fail_count > 0:
-        q_array = _interpolate_failed_points(q_traj, success_flags)
-    else:
-        q_array = np.array(q_traj)
-
-    # Filter trajectory to only include the drawing arm + hand joints and
-    # deduplicate coupled finger joints. Real-robot fingers have a single
-    # motor driving both proximal and distal URDF joints via a mechanical
-    # linkage; the Webots digital twin mirrors this coupling in
-    # FINGER_PROXIMAL_MOTORS. IK never actuates finger joints (they stay at
-    # the pose set by _set_initial_arm_pose), so the proximal and distal
-    # columns are guaranteed to be identical — we emit only one column per
-    # unique motor name.
-    if arm == "left":
-        candidate_indices = list(range(2, 19))   # left arm (2-7) + hand (8-18)
-    else:
-        candidate_indices = list(range(19, 36))  # right arm (19-24) + hand (25-35)
-
-    drawing_joint_indices: List[int] = []
-    joint_names: List[str] = []
-    seen_motors = set()
-    for urdf_idx in candidate_indices:
-        motor_name = URDF_TO_MOTOR_NAME.get(urdf_idx, f"joint_{urdf_idx}")
-        if motor_name in seen_motors:
-            continue
-        seen_motors.add(motor_name)
-        drawing_joint_indices.append(urdf_idx)
-        joint_names.append(motor_name)
-
-    q_array = q_array[:, drawing_joint_indices]
-
-    # Create trajectory
-    trajectory = Trajectory(
-        joint_names=joint_names,
-        waypoints=q_array,
+    hand = _hand_pose(arm, grip_style)
+    return Trajectory(
+        joint_names=[*ARM_JOINTS[arm], *hand],
+        waypoints=np.hstack([q, np.tile(list(hand.values()), (total, 1))]),
+        coordinate_frame="model",
         metadata={
             "source": "pib3",
             "robot_model": "pib",
-            "tcp_link": tcp_link,
             "arm": arm,
             "grip_style": grip_style,
-            "total_points": len(q_array),
-            "success_count": success_count,
-            "fail_count": fail_count,
-            "success_rate": success_count / total_points if total_points > 0 else 0,
+            "pen_length": config.ik.pen_length,
+            "total_points": total,
+            "success_count": count,
+            "fail_count": total - count,
+            "success_rate": count / total,
             "paper_config": {
                 "start_x": paper.start_x,
                 "size": paper.size,
                 "center_y": paper.center_y,
                 "height_z": paper.height_z,
                 "drawing_scale": paper.drawing_scale,
+                "rotation": paper.rotation,
             },
         },
     )
-
-    return trajectory

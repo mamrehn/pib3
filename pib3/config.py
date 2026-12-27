@@ -19,21 +19,28 @@ def default_host() -> str:
 
 @dataclass
 class PaperConfig:
-    """Configuration for the drawing surface (paper), in the robot TORSO frame.
+    """Where the sheet of paper lies, and how the picture fills it.
 
-    Coordinates are in meters in the torso frame — the frame the DH ``base`` is
-    defined in, and the frame IK targets use. Any field left as ``None`` is
-    auto-placed by ``sketch_to_trajectory`` around a reachable anchor (so the
-    paper centre is reachable by construction); override these on hardware to
-    match the real drawing surface.
+    Meters from the middle of pib's torso (the frame of the pib SDK):
+    x counts **backwards**, so in front of pib it is negative; y counts to
+    pib's right; z counts up. The torso's middle is 0.355 m above the bottom of
+    pib's base.
+
+    Anything left at ``None`` gets a place where the arm draws well at that
+    height. ``trajectory.metadata["paper_config"]`` tells where that is: put
+    the real sheet there, or set the values to where yours lies.
 
     Attributes:
-        start_x: Paper near-edge X (torso frame, m). None → auto from anchor.
-        size: Paper width/height in meters (assumes square paper).
-        height_z: Drawing-plane Z (torso frame, m). None → auto from anchor.
-        center_y: Paper center Y (torso frame, m). None → auto from anchor.
-        drawing_scale: Scale factor for drawing within paper bounds (0.0-1.0).
-        lift_height: Pen-up distance in meters when moving between strokes.
+        start_x: x of the edge that is far from pib, where the top of the
+            picture is.
+        size: Width and height of the (square) paper.
+        height_z: z of the paper. None: 0.2, that is 0.555 above the bottom of
+            pib's base.
+        center_y: y of the paper's middle.
+        drawing_scale: Share of the paper that the picture fills (0.0-1.0).
+        lift_height: How high the pen is lifted between strokes.
+        rotation: Turns the picture on the paper, in degrees counter-clockwise.
+            With 0, pib sees it upright; with 180, somebody who faces pib does.
     """
     start_x: Optional[float] = None
     size: float = 0.10
@@ -41,66 +48,87 @@ class PaperConfig:
     center_y: Optional[float] = None
     drawing_scale: float = 0.8
     lift_height: float = 0.03
+    rotation: float = 0.0
 
 
 @dataclass
 class IKConfig:
-    """Configuration for the inverse kinematics solver.
-
-    The solver is roboticstoolbox ``ikine_LM`` (Levenberg-Marquardt). Only
-    ``max_iterations``, ``slimit`` and ``tolerance`` affect it.
+    """Which arm draws, and with what.
 
     Attributes:
-        max_iterations: Max iterations per IK search attempt (ikine_LM ilimit).
-        slimit: Number of search attempts with random restarts per point
-            (ikine_LM slimit). Higher values find solutions for more poses at
-            the cost of more compute on hard/unreachable targets.
-        tolerance: Position tolerance in meters.
+        max_iterations: No longer used (since 0.4 the solver needs no tuning).
+        slimit: No longer used.
+        tolerance: How far from its place a point still counts as reached, in
+            meters.
         arm: Which arm to use for drawing ("left" or "right").
-        grip_style: Drawing grip style:
-            - "index_finger": Use extended index finger as drawing tool (default).
-            - "pencil_grip": Clenched fist holding a pencil, tip near pinky base.
+        grip_style: What touches the paper:
+            - "index_finger": the tip of the stretched index finger (default).
+            - "pencil_grip": a pencil in the fist, which stands out below the
+              little finger.
+        pen_length: How far the pen's tip stands out, in meters: below the
+            little finger (None: 0.05), or beyond the tip of the index finger
+            if a pen is fixed to it (None: no pen).
     """
     max_iterations: int = 300
     slimit: int = 100
     tolerance: float = 0.002
     arm: str = "left"
     grip_style: Literal["index_finger", "pencil_grip"] = "index_finger"
+    pen_length: Optional[float] = None
 
 
 @dataclass
 class ImageConfig:
-    """Configuration for image-to-sketch conversion.
+    """How a picture becomes strokes.
+
+    Lengths in pixels are those of the picture as it is given.
 
     Attributes:
-        threshold: Black/white threshold (0-255).
-        auto_foreground: Automatically detect minority pixels as foreground.
-        simplify_tolerance: Douglas-Peucker simplification tolerance in pixels.
-        min_contour_length: Minimum contour length in pixels.
-        min_contour_points: Minimum vertices after simplification.
-        margin: Margin/padding in normalized coordinates (0.0-1.0).
-        optimize_path_order: Use TSP optimization to minimize pen-up travel.
+        threshold: What counts as drawn. "auto" (default): whatever is clearly
+            darker than the paper around it, also in a photo that is darker at
+            one side. Or a brightness from 0 (black) to 255 (white): all that
+            is darker.
+        auto_foreground: Also find light lines on a dark ground, as on a
+            blackboard. False: only dark lines count.
+        trace: What becomes a stroke:
+            - "auto" (default): the middle of lines, the outline of filled
+              shapes.
+            - "centerline": the middle of everything.
+            - "outline": the outline of everything, also of lines; pib then
+              draws each line twice, along both edges.
+        simplify_tolerance: How far a stroke may be from the drawn line, in
+            pixels. Larger values give fewer points.
+        min_contour_length: Leave out what is smaller, in pixels around it:
+            specks of dust and noise.
+        min_contour_points: Leave out outlines with fewer corners.
+        margin: Empty border around the picture, as a share of the paper.
+        optimize_path_order: Draw what is near next, so that the pen travels
+            less in the air.
+        crop: Let the drawing fill the paper, whatever empty space the picture
+            has around it.
     """
-    threshold: int = 128
+    threshold: Union[int, Literal["auto"]] = "auto"
     auto_foreground: bool = True
-    simplify_tolerance: float = 2.0
+    simplify_tolerance: float = 1.0
     min_contour_length: int = 10
     min_contour_points: int = 3
     margin: float = 0.05
     optimize_path_order: bool = True
+    trace: Literal["auto", "centerline", "outline"] = "auto"
+    crop: bool = False
 
 
 @dataclass
 class TrajectoryConfig:
-    """Full configuration for trajectory generation.
-
-    Combines paper, IK, and image settings with additional parameters.
+    """How a picture becomes a movement of the arm.
 
     Attributes:
-        paper: Paper/drawing surface configuration.
-        ik: Inverse kinematics solver configuration.
-        image: Image processing configuration.
-        point_density: Interpolation density for smooth motion.
+        paper: Where the paper lies.
+        ik: Which arm draws, and with what.
+        image: What counts as a line in the picture.
+        point_density: Distance between two points of a stroke, as a share of
+            the picture: 0.01 is about 1 mm on a sheet of 10 cm. Smaller values
+            draw slower and finer.
     """
     paper: PaperConfig = field(default_factory=PaperConfig)
     ik: IKConfig = field(default_factory=IKConfig)

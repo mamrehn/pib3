@@ -458,7 +458,7 @@ class HandLandmarks:
             return (float(self.landmarks[0][0]), float(self.landmarks[0][1]))
         return (0.0, 0.0)
 
-    def get_keypoint(self, which: Union[int, str]) -> Optional[Keypoint]:
+    def get_keypoint(self, index: Union[int, str]) -> Optional[Keypoint]:
         """One point of the hand by its name or MediaPipe number (0-20).
 
         The names: ``"wrist"``, ``"thumb_cmc"``, ``"thumb_mcp"``,
@@ -477,7 +477,7 @@ class HandLandmarks:
             >>> print(tip.x, tip.y)
         """
         points = self.keypoints or [Keypoint(float(p[0]), float(p[1])) for p in self.landmarks]
-        return _find_keypoint(points, HAND_KEYPOINT_NAMES, which)
+        return _find_keypoint(points, HAND_KEYPOINT_NAMES, index)
 
     def _calculate_finger_angles(self) -> FingerAngles:
         """
@@ -723,7 +723,7 @@ class PoseKeypoints:
             bbox=detection.bbox,
         )
 
-    def get_keypoint(self, which: Union[int, str]) -> Optional[Keypoint]:
+    def get_keypoint(self, index: Union[int, str]) -> Optional[Keypoint]:
         """One point by its name (``"left_wrist"``) or COCO number (0-16).
 
         Returns:
@@ -732,7 +732,7 @@ class PoseKeypoints:
         Raises:
             ValueError: for a name no point has.
         """
-        return _find_keypoint(self.keypoints, COCO_KEYPOINT_NAMES, which)
+        return _find_keypoint(self.keypoints, COCO_KEYPOINT_NAMES, index)
 
 @dataclass
 class AIModelInfo:

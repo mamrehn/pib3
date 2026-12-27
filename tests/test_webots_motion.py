@@ -19,6 +19,7 @@ from pib3 import EmergencyStopError, Joint, Trajectory
 from pib3.backends.hints import already_hinted, reset_hints
 from pib3.backends.robot import RealRobotBackend
 from pib3.backends.webots import JOINT_TO_WEBOTS_MOTOR, WebotsBackend
+from pib3.kinematics import ARM_JOINTS, WEBOTS_MIRRORED_JOINTS
 
 from .fake_webots import TIMESTEP, controller_module
 
@@ -426,6 +427,74 @@ def test_go_home_lets_the_arms_hang(sim):
     assert pose == {"shoulder_vertical_left": pytest.approx(90, abs=3),
                     "elbow_left": pytest.approx(-45, abs=3),
                     "turn_head_motor": pytest.approx(0, abs=3)}
+
+
+# ==================== hands ====================
+
+
+@pytest.mark.parametrize("arm, place", [("left", [-400, -200, 500]), ("right", [-350, 250, 650])])
+def test_the_hand_goes_to_a_place(sim, arm, place):
+    assert sim.move_hand(arm, place)
+    assert sim.get_hand_position(arm) == pytest.approx(place, abs=5)
+    # Independent of pib3's own way back: Webots' angles, measured at the 3D model.
+    names = ARM_JOINTS[arm]
+    webots = np.degrees([motor(sim, name).target for name in names])
+    model = [-a if name in WEBOTS_MIRRORED_JOINTS else a for name, a in zip(names, webots)]
+    assert pib3.forward_kinematics(arm, model) == pytest.approx(place, abs=1)
+
+
+def test_where_the_hand_is(sim):
+    """The arms hang: measured in Webots."""
+    sim.go_home()
+    sim.sleep(1)
+    assert sim.get_hand_position("left") == pytest.approx([-42.0, -224.9, -160.4], abs=3)
+    assert sim.get_hand_position("right") == pytest.approx([-42.6, 225.4, -160.5], abs=3)
+    palm = sim.get_hand_position("right", "palm")
+    assert palm[2] == pytest.approx(-160.5 + 120, abs=15), "the palm is above the fingertip"
+
+
+def test_a_place_out_of_reach_moves_nothing(sim):
+    before = motor(sim, "elbow_left").target
+    with pytest.raises(ValueError, match="out of the left arm's reach.*x counts backwards"):
+        sim.move_hand("left", [900, -200, 400])
+    with pytest.raises(ValueError, match="through pib's body"):
+        sim.move_hand("left", [0, 0, 300])
+    for wrong in (dict(arm="lft"), dict(point="nose"), dict(pointing="north"), dict(xyz_mm=[1, 2])):
+        with pytest.raises(ValueError):
+            sim.move_hand(**{"arm": "left", "xyz_mm": [-400, -200, 500], **wrong})
+    assert motor(sim, "elbow_left").target == before
+
+
+def test_a_small_step_of_the_hand_is_a_small_step_of_the_arm(sim):
+    names = ARM_JOINTS["left"]
+    sim.move_hand("left", [-400, -200, 500])
+    before = np.degrees([motor(sim, name).target for name in names])
+    sim.move_hand("left", [-400, -200, 520])
+    after = np.degrees([motor(sim, name).target for name in names])
+    assert np.abs(after - before).max() < 12
+
+
+def test_a_drawing_is_the_same_in_webots(sim):
+    """The arm model's angles, turned to how Webots' motors count."""
+    sketch = pib3.Sketch([pib3.Stroke([[0.2, 0.2], [0.8, 0.2], [0.8, 0.7]])])
+    drawing = pib3.sketch_to_trajectory(sketch, pib3.TrajectoryConfig(point_density=0.04))
+    way = []
+
+    def look(done, total):
+        way.append(sim.get_hand_position("left", timeout=0))
+
+    assert sim.run_trajectory(drawing, progress_callback=look)
+    sim.sleep(0.5)                       # the arm is a little behind
+    assert sim.get_hand_position("left") == pytest.approx(drawing.hand_path()[-1], abs=3)
+    ink = np.array(way)[np.array(way)[:, 2] < 201.5]
+    assert np.ptp(ink[:, 0]) == pytest.approx(0.5 * 80, abs=3) and np.ptp(ink[:, 1]) == pytest.approx(0.6 * 80, abs=3)
+    assert motor(sim, "index_left_stretch").target == pytest.approx(0.0, abs=1e-6), "stretched"
+
+
+def test_an_unknown_joint_in_a_trajectory_is_an_error(sim):
+    with pytest.raises(ValueError, match="elbow_left"):
+        sim.run_trajectory(pib3.Trajectory(["elbow_lft"], [[0.1]]))
+    assert sim.run_trajectory(pib3.Trajectory(["elbow_left"], [])) is True
 
 
 def test_diagnose_works_at_any_time(controller, capsys):

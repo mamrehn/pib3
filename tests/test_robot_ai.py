@@ -145,7 +145,7 @@ def test_every_body_point_has_a_name():
                                       message["frame_height"])
     for index, name in enumerate(COCO_KEYPOINT_NAMES):
         assert getattr(pose, name) is pose.get_keypoint(name) is pose.keypoints[index]
-        assert pose.get_keypoint(index).name == name
+        assert pose.get_keypoint(index=index).name == name
     assert pose.get_keypoint(17) is None and pose.get_keypoint(-1) is None
     with pytest.raises(ValueError, match="Did you mean 'left_wrist'"):
         pose.get_keypoint("left_rist")

@@ -14,6 +14,10 @@ Quick Start:
     ...     robot.set_joint(Joint.ELBOW_LEFT, 50.0)
     ...     angle = robot.get_joint(Joint.ELBOW_LEFT)
     >>>
+    >>> # Bring the fingertip to a place: 35 cm in front, 20 cm to the left
+    >>> with Robot(host="172.26.34.149") as robot:
+    ...     robot.move_hand("left", [-350, -200, 400], speed=30)
+    >>>
     >>> # Generate and run a drawing trajectory
     >>> import pib3
     >>> trajectory = pib3.generate_trajectory("drawing.png")
@@ -36,7 +40,10 @@ if TYPE_CHECKING:
     import PIL.Image
 
 # Core types
-from .types import Joint, Sketch, Stroke, HandPose, LEFT_HAND_JOINTS, RIGHT_HAND_JOINTS, AIModel, ImuType, DEPRECATED_MODEL_ALIASES, LAPTOP_ONLY_MODELS
+from .types import (
+    DEPRECATED_MODEL_ALIASES, LAPTOP_ONLY_MODELS, LEFT_HAND_JOINTS, RIGHT_HAND_JOINTS,
+    AIModel, HandPose, ImuType, Joint, Sketch, Stroke,
+)
 
 # Emergency stop
 from .safety import EmergencyStopError, DEFAULT_STOP_KEYS
@@ -46,6 +53,7 @@ from .config import PaperConfig, IKConfig, ImageConfig, TrajectoryConfig, LowLat
 
 # Core functions
 from .image import image_to_sketch
+from .kinematics import IKSolution, forward_kinematics, solve_ik
 from .trajectory import Trajectory, sketch_to_trajectory, verify_ik
 
 # Backends
@@ -119,6 +127,9 @@ __all__ = [
     "image_to_sketch",
     "sketch_to_trajectory",
     "generate_trajectory",
+    "solve_ik",
+    "forward_kinematics",
+    "IKSolution",
     "verify_ik",
     # Backends
     "RobotBackend",
@@ -173,51 +184,44 @@ def generate_trajectory(
     progress_callback: Optional[Callable[[int, int, bool], None]] = None,
 ) -> Trajectory:
     """
-    Convenience function: Convert image directly to robot trajectory.
+    Turn a picture into the movement of an arm that draws it.
 
-    This is a one-shot function that combines image_to_sketch() and
-    sketch_to_trajectory() for simple use cases.
+    The same as :func:`~pib3.image_to_sketch` and then
+    :func:`~pib3.sketch_to_trajectory`.
 
     Args:
-        image: Input image (file path, numpy array, or PIL Image).
-        output_path: If provided, save trajectory JSON to this path.
-        config: Full configuration (uses sensible defaults if None).
-        initial_q: Initial joint configuration to start IK solving from.
-            Can be one of:
-            - numpy array of shape (n_joints,) with joint positions in radians
-            - dict mapping joint names to positions in radians
-            - Trajectory object (uses last waypoint)
-            - None (default): use fixed initial pose for drawing
-
-            This enables sequential trajectory execution where each new
-            trajectory starts from the robot's current position.
+        image: The picture: path of a file, numpy array (RGB) or PIL Image.
+        output_path: Also save the movement in this file (JSON).
+        config: Paper, arm, pen and picture settings. None: the defaults.
+        initial_q: Where the arm is before, so that it begins close to there:
+            the trajectory drawn before, or a dict of joint angles in radians
+            (``robot.get_joints(unit="rad")`` of the real robot). None: the most
+            comfortable pose.
         progress_callback: Called after each computed arm pose with
-            ``(done, total, reached)``: a larger picture takes a while.
+            ``(done, total, reached)``.
 
     Returns:
-        Trajectory object ready for execution.
+        The movement, for ``robot.run_trajectory()``. ``metadata["paper_config"]``
+        says where the paper has to lie, in meters from the middle of the torso.
+
+    Raises:
+        FileNotFoundError: if the picture does not exist.
+        ValueError: if there is nothing to draw or a setting is invalid.
+        RuntimeError: if the arm reaches no point of the drawing.
 
     Examples:
         >>> import pib3
         >>> trajectory = pib3.generate_trajectory("my_drawing.png")
         >>> trajectory.to_json("output.json")
 
-        >>> # Show the progress
-        >>> def show(done, total, reached):
-        ...     print(f"{done} of {total}", end="\\r")
-        >>> trajectory = pib3.generate_trajectory("my_drawing.png", progress_callback=show)
-
-        >>> # With custom config
-        >>> from pib3 import TrajectoryConfig, PaperConfig
-        >>> config = TrajectoryConfig(
-        ...     paper=PaperConfig(size=0.20, drawing_scale=0.9),
-        ... )
+        >>> # A larger sheet
+        >>> from pib3 import PaperConfig, TrajectoryConfig
+        >>> config = TrajectoryConfig(paper=PaperConfig(size=0.20))
         >>> trajectory = pib3.generate_trajectory("drawing.png", config=config)
 
-        >>> # Sequential trajectories (robot draws multiple images)
-        >>> traj1 = pib3.generate_trajectory("image1.png")
-        >>> traj2 = pib3.generate_trajectory("image2.png", initial_q=traj1)
-        >>> traj3 = pib3.generate_trajectory("image3.png", initial_q=traj2)
+        >>> # One picture after the other
+        >>> first = pib3.generate_trajectory("image1.png")
+        >>> second = pib3.generate_trajectory("image2.png", initial_q=first)
     """
     if config is None:
         config = TrajectoryConfig()

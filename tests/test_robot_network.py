@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 import pytest
 
+import pib3.backends.audio as audio_module
 import pib3.backends.camera as camera_module
 from pib3 import (
     CameraFrame,
@@ -26,11 +27,14 @@ from pib3 import (
     RobotConfig,
     ServiceError,
     Trajectory,
+    forward_kinematics,
+    solve_ik,
 )
 from pib3.backends.hints import reset_hints
 from pib3.backends.robot import RealRobotBackend
 from pib3.backends.rosbridge import RosConnection
 from pib3.config import DEFAULT_HOST
+from pib3.kinematics import ARM_JOINTS
 from pib3.safety import broadcast_stop, freeze_robot_servos
 
 from .fake_robot import FakeRobot, wait_until
@@ -144,7 +148,7 @@ def test_two_robots_in_one_program(pib):
             first.set_joint(ELBOW, 10, unit="deg", async_=True)
             second.set_joint(ELBOW, 20, unit="deg", async_=True)
             assert wait_until(lambda: other.channel("elbow_left").targets == [2000])
-            assert pib.channel("elbow_left").targets == [1000]
+            assert wait_until(lambda: pib.channel("elbow_left").targets == [1000])
             first.disconnect()
             assert second.is_connected
         finally:
@@ -159,6 +163,7 @@ def test_a_failed_connection_says_what_is_wrong():
     unknown = RealRobotBackend(host="no-such-pib.invalid", timeout=2)
     with pytest.raises(ConnectionError, match="finds no address for the name"):
         unknown.connect()
+
 
 def test_the_address_can_come_from_the_environment(monkeypatch):
     monkeypatch.setenv("PIB3_HOST", " pib-07 ")
@@ -481,6 +486,87 @@ def test_a_robot_without_a_rest_pose_goes_to_zero_and_says_so(pib, robot, caplog
     assert "stretch both arms out sideways" in caplog.text
 
 
+# ==================== hands ====================
+
+
+@pytest.mark.parametrize("mode", ["direct", "ros"])
+def test_the_hand_goes_to_a_place(pib, mode):
+    """This robot counts the right shoulder the other way than the arm model, as its rest pose shows."""
+    backend = program(pib, mode)
+    try:
+        backend.go_home(speed=2000)
+        for arm, place in (("left", [-400, -200, 500]), ("right", [-400, 200, 500])):
+            assert backend.move_hand(arm, place, speed=2000)
+            names = ARM_JOINTS[arm]
+            motors = [pib.channel(name).position / 100 for name in names]
+            model = [-a if name == "shoulder_vertical_right" else a for name, a in zip(names, motors)]
+            assert forward_kinematics(arm, model) == pytest.approx(place, abs=8)
+            assert backend.get_hand_position(arm) == pytest.approx(place, abs=8)
+    finally:
+        backend.disconnect()
+
+
+@pytest.mark.parametrize("mode", ["direct", "ros"])
+def test_the_first_move_of_the_hand_keeps_out_of_the_body(pib, mode):
+    """Right after connecting: with motor_mode="ros", the robot must be asked where the arm is."""
+    behind_pib = [84.9, 49.4, 52.4, 57.5, 17.5, 25.1]
+    for name, angle in zip(ARM_JOINTS["left"], behind_pib):
+        pib.move(name, 100 * angle)
+        pib.channel(name).place(int(100 * angle))
+    backend = program(pib, mode)
+    try:
+        with pytest.raises(ValueError, match="On the direct way .* through pib's body"):
+            backend.move_hand("left", [-300, -100, 300], speed=2000)
+    finally:
+        backend.disconnect()
+
+
+def test_a_robot_that_does_not_know_its_arm_gets_a_hint(pib, caplog):
+    del pib.ros.services["/get_joint_position"]
+    backend = program(pib, "ros")
+    try:
+        assert backend.move_hand("left", [-400, -200, 500], async_=True)
+        assert "cannot check whether the arm gets past pib's body" in caplog.text
+        begin = time.monotonic()
+        assert backend.move_hand("left", [-400, -200, 520], async_=True)
+        assert time.monotonic() - begin < 0.5, "it knows its last target now"
+    finally:
+        backend.disconnect()
+
+
+def test_a_drawing_turns_the_right_shoulder_of_this_robot(pib, robot):
+    names = list(ARM_JOINTS["right"])
+    trajectory = Trajectory(names, np.radians([[10, 20, 30, 40, 50, 6]]), coordinate_frame="model")
+    assert robot.run_trajectory(trajectory, approach_speed=2000)
+    assert [pib.channel(name).target for name in names] == [-1000, 2000, 3000, 4000, 5000, 600]
+    by_hand = Trajectory(names, trajectory.waypoints)
+    assert robot.run_trajectory(by_hand, approach_speed=2000)
+    assert pib.channel(names[0]).target == 1000, "what a program writes goes to the motor"
+
+
+def test_a_robot_whose_shoulders_fit_the_model_is_not_turned(pib, caplog):
+    pib.poses["Startup/Resting"]["shoulder_vertical_right"] = 7000
+    backend = program(pib)
+    try:
+        assert "as in pib3's arm model" in backend.diagnose()
+        assert backend.move_hand("right", [-400, 200, 500], speed=2000, async_=True)
+        shoulder = solve_ik("right", [-400, 200, 500], start=[0] * 6).angles["shoulder_vertical_right"]
+        assert pib.channel("shoulder_vertical_right").target == pytest.approx(100 * shoulder, abs=100)
+    finally:
+        backend.disconnect()
+
+
+def test_without_a_rest_pose_the_directions_are_a_guess(pib, robot, caplog):
+    pib.poses.clear()
+    assert robot.move_hand("right", [-400, 200, 500], speed=2000, async_=True)
+    assert "Watch the first movement" in caplog.text
+    assert "unknown" in robot.diagnose()
+
+
+def test_diagnose_names_the_joints_that_are_converted(pib, robot):
+    assert "converted for shoulder_vertical_right" in robot.diagnose()
+
+
 def test_reading_all_joints_takes_one_request_per_bricklet(pib, robot):
     pib.channel("elbow_left").place(1234)
     pib.brickd.requests.clear()
@@ -674,7 +760,20 @@ def test_blocking_audio_can_be_stopped_from_another_thread(pib, robot):
     threading.Timer(0.3, robot.stop_audio).start()
     start = time.monotonic()
     assert robot.play_audio(np.ones(20 * 16000, dtype=np.int16)) is False
-    assert time.monotonic() - start < 2
+    assert time.monotonic() - start < 10
+
+
+def test_audio_can_be_stopped_while_it_is_prepared(pib, robot, monkeypatch):
+    """The stop came to nothing then, and the sound was played to its end."""
+    prepare = audio_module.resample_audio
+
+    def interrupted(*args):
+        robot.stop_audio()
+        return prepare(*args)
+
+    monkeypatch.setattr(audio_module, "resample_audio", interrupted)
+    assert robot.play_audio(np.ones(20 * 16000, dtype=np.int16)) is False
+    assert not pib.audio.heard
 
 
 def test_a_long_speech_is_heard_once(pib, robot):

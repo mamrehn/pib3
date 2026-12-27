@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import replace
 from typing import (
-    TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union,
+    TYPE_CHECKING, Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union,
 )
 
 import numpy as np
@@ -26,6 +26,7 @@ from .hints import Report, hint
 from .audio import AudioOutput, AudioInput, RobotAudioPlayer, RobotAudioRecorder, DEFAULT_SAMPLE_RATE
 from .rosbridge import RosConnection, ServiceError, Subscription, check_port
 from ..config import DEFAULT_HOST, LowLatencyConfig, RobotConfig, default_host
+from ..kinematics import joints_mirrored_in
 from ..safety import ESTOP_TOPIC, ESTOP_TOPIC_TYPE, estop_message, parse_estop_message
 from ..types import DEFAULT_MOTOR_SETTINGS, ImuType, AIModel, resolve_model_name
 from .detection_messages import detection_topic
@@ -326,6 +327,7 @@ class RealRobotBackend(RobotBackend):
 
     # Use robot-specific joint limits (requires calibration for percentage mode)
     JOINT_LIMITS_FILE = "joint_limits_robot.yaml"
+    MOTOR_FRAME = "robot"
 
     # Default timeout for waiting for joint data from ROS (seconds)
     DEFAULT_GET_JOINTS_TIMEOUT = 5.0
@@ -464,6 +466,7 @@ class RealRobotBackend(RobotBackend):
         # the robot clamps before it inverts.
         self._motor_table: Optional[Dict[str, Dict[str, Any]]] = None
         self._rest_pose: Optional[Dict[str, float]] = None    # radians, see _home_pose
+        self._mirrored_joints: Optional[FrozenSet[str]] = None    # see _mirrored_arm_joints
         self._motor_pins: Dict[str, MotorPins] = {}
         self._motor_invert: Dict[str, bool] = {}
         self._motor_range_cd: Dict[str, Tuple[int, int]] = {}
@@ -743,6 +746,9 @@ class RealRobotBackend(RobotBackend):
             "" if self._motors_powered else "this robot does not report it; look in Cerebra")
         row("emergency stop", f"ACTIVE ({self.stop_reason})" if self.stopped else "not active",
             "make the robot safe, then robot.resume()" if self.stopped else "")
+        turned = self._mirrored_arm_joints()
+        row("directions of the arms", "unknown: the robot does not tell its rest pose" if not self._stored_rest_pose()
+            else f"converted for {', '.join(sorted(turned))}" if turned else "as in pib3's arm model")
 
         image = ask('/get_camera_image').get('image_base64')
         row("camera", f"sends images ({len(image) * 3 // 4 // 1024} kB each)" if image
@@ -859,14 +865,43 @@ class RealRobotBackend(RobotBackend):
             self._motor_table = self._fetch_robot_motor_config() or {}
         return self._motor_table
 
-    def _home_pose(self) -> Dict[str, float]:
-        """The rest pose of this robot, as its owner set it in Cerebra."""
+    def _stored_rest_pose(self) -> Dict[str, float]:
+        """The rest pose of this robot (radians), read once per connection; {} if it has none."""
         if self._rest_pose is None and self.is_connected:
             self._rest_pose = self._fetch_rest_pose()
-        return dict(self._rest_pose) if self._rest_pose else super()._home_pose()
+        return self._rest_pose or {}
 
-    def _fetch_rest_pose(self) -> Optional[Dict[str, float]]:
-        """Read the rest pose (radians) from pib-api, or None if there is none."""
+    def _home_pose(self) -> Dict[str, float]:
+        """The rest pose of this robot, as its owner set it in Cerebra."""
+        pose = self._stored_rest_pose()
+        if not pose and self.is_connected:
+            hint("rest-pose",
+                 "This robot does not tell its rest pose, so go_home() moves every joint "
+                 "to 0 degrees. pib may stretch both arms out sideways then: keep clear. "
+                 "Is the robot up to date, and port "
+                 f"{self._low_latency_config.api_port} (pib-api) reachable?")
+        return dict(pose) or super()._home_pose()
+
+    def _mirrored_arm_joints(self) -> FrozenSet[str]:
+        """Shoulder joints that this robot counts the other way than the arm model.
+
+        Robots differ in that. The rest pose, in which the arms hang, shows it.
+        """
+        if self._mirrored_joints is None and self.is_connected:
+            pose = self._stored_rest_pose()
+            self._mirrored_joints = joints_mirrored_in(pose)
+            if not pose:
+                hint("arm-directions",
+                     "This robot does not tell its rest pose, so pib3 cannot check which way "
+                     "its shoulders turn. Watch the first movement of an arm: if it goes the "
+                     "wrong way, press the emergency stop.")
+            elif self._mirrored_joints:
+                logger.info("This robot counts %s the other way round than pib3's arm model; "
+                            "pib3 converts that.", " and ".join(sorted(self._mirrored_joints)))
+        return self._mirrored_joints or frozenset()
+
+    def _fetch_rest_pose(self) -> Dict[str, float]:
+        """Read the rest pose (radians) from pib-api, or {} if there is none."""
         try:
             poses = {pose["name"]: pose["poseId"] for pose in self._api_get("pose")["poses"]}
             pose_id = urllib.parse.quote(str(poses[self.REST_POSE_NAME]), safe="")
@@ -876,15 +911,8 @@ class RealRobotBackend(RobotBackend):
                 for p in positions if p["motorName"] in self.MOTOR_NAMES
             }
         except Exception as exc:
-            pose = {}
             logger.debug("No rest pose from pib-api: %s", exc)
-        if not pose:
-            hint("rest-pose",
-                 "This robot does not tell its rest pose, so go_home() moves every joint "
-                 "to 0 degrees. pib may stretch both arms out sideways then: keep clear. "
-                 "Is the robot up to date, and port "
-                 f"{self._low_latency_config.api_port} (pib-api) reachable?")
-            return None
+            return {}
         return pose
 
     def _apply_robot_motor_config(self, table: Dict[str, Dict[str, Any]],
@@ -1706,6 +1734,7 @@ class RealRobotBackend(RobotBackend):
             self._disconnect_tinkerforge()
             self._motor_table = None
             self._rest_pose = None
+            self._mirrored_joints = None
             self._motor_invert = {}
             self._motor_range_cd = {}
             self._motor_clamp_first = {}

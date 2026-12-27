@@ -6,6 +6,7 @@ plays and records is tested in ``test_robot_network.py``.
 """
 
 import io
+import math
 import subprocess
 import sys
 import threading
@@ -186,6 +187,19 @@ def test_resampling_keeps_duration_and_pitch(rates):
     assert result.dtype == np.int16 and len(result) == pytest.approx(after, abs=1)
     assert loudest_frequency(result, after) == pytest.approx(440, abs=1)
     assert np.abs(result[1000:-1000]).max() == pytest.approx(10000, rel=0.03)
+
+
+@pytest.mark.parametrize("rates", [(16000, 44100), (44100, 16000), (22050, 48000), (48000, 8000), (7, 5)])
+@pytest.mark.parametrize("count", [1, 2, 60, 5000])
+def test_resampling_computes_what_scipy_does(rates, count):
+    signal = pytest.importorskip("scipy.signal")
+    before, after = rates
+    divisor = math.gcd(before, after)
+    samples = 8000 * np.random.default_rng(count).normal(size=count)
+    ours = audio_module._resample(samples, after // divisor, before // divisor)
+    theirs = signal.resample_poly(samples, after // divisor, before // divisor)
+    assert ours.shape == theirs.shape
+    assert ours == pytest.approx(theirs, abs=1e-6)
 
 
 def test_resampling_removes_what_the_new_rate_cannot_hold():

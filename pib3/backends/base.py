@@ -10,13 +10,16 @@ from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import (
-    TYPE_CHECKING, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union,
+    TYPE_CHECKING, Callable, Dict, FrozenSet, Iterable, List, Literal, Optional, Sequence, Tuple, Union,
 )
 
 import numpy as np
 import yaml
 
 from .._threads import BackgroundWorker, wait
+from ..kinematics import (
+    ARM_JOINTS, WEBOTS_MIRRORED_JOINTS, Tool, _way_through_body, forward_kinematics, hand_tool, solve_ik,
+)
 from ..types import Joint, HandPose, MOTOR_GROUPS
 from ..safety import (
     DEFAULT_STOP_KEYS,
@@ -277,19 +280,9 @@ class RobotBackend(ABC):
     # - "joint_limits_robot.yaml" for real robot
     JOINT_LIMITS_FILE: str = "joint_limits_webots.yaml"
 
-    # Coordinate frame a Trajectory is stored in (canonical = Webots motor
-    # radians, matching Trajectory.COORDINATE_FRAME). Used as the fallback
-    # source when a trajectory's coordinate_frame is unknown — see
-    # _trajectory_to_backend_radians.
-    TRAJECTORY_SOURCE_LIMITS_FILE: str = "joint_limits_webots.yaml"
-
-    # Maps a Trajectory.coordinate_frame name to the joint-limits file that
-    # describes that frame's joint conventions, so playback can remap a
-    # trajectory from whatever frame it was authored in into this backend's.
-    TRAJECTORY_FRAME_LIMITS: Dict[str, str] = {
-        "webots": "joint_limits_webots.yaml",
-        "robot": "joint_limits_robot.yaml",
-    }
+    # Whose angles this robot's motors count, as in Trajectory.coordinate_frame:
+    # "webots" in the simulation, "robot" on the real one.
+    MOTOR_FRAME: str = "webots"
 
     def __init__(self):
         # Networking (host/port) is a concern of networked backends only —
@@ -1296,6 +1289,145 @@ class RobotBackend(ABC):
         """
         ...
 
+    # --- Hands ---
+
+    def _mirrored_arm_joints(self) -> FrozenSet[str]:
+        """Arm joints whose motor turns the other way than the arm model says."""
+        return WEBOTS_MIRRORED_JOINTS if self.MOTOR_FRAME == "webots" else frozenset()
+
+    def _arm_model_angles(self, arm: str, timeout: Optional[float] = None) -> Optional[np.ndarray]:
+        """The arm's six angles in degrees as the arm model counts, or None if unknown."""
+        names = ARM_JOINTS[arm]
+        now = self._get_joints_radians(list(names), timeout=timeout)
+        if any(now.get(name) is None for name in names):
+            return None
+        mirrored = self._mirrored_arm_joints()
+        return np.degrees([-now[name] if name in mirrored else now[name] for name in names])
+
+    def get_hand_position(
+        self,
+        arm: str,
+        point: Union[str, Tool] = "index_finger",
+        pen_length: Optional[float] = None,
+        timeout: Optional[float] = None,
+    ) -> Optional[np.ndarray]:
+        """
+        Where a point of the hand is now.
+
+        Computed from the angles of the arm's six joints.
+
+        Args:
+            arm: ``"left"`` or ``"right"``: pib's own left and right.
+            point: ``"index_finger"`` (the tip of the stretched finger),
+                ``"palm"`` or ``"pencil_grip"``.
+            pen_length: Length in mm of a pen in the hand.
+            timeout: Max wait time for the joints (seconds), as in
+                :meth:`get_joints`.
+
+        Returns:
+            ``[x, y, z]`` in mm from the middle of the torso: x **backwards**
+            (in front of pib it is negative), y to pib's right, z up. None if
+            the robot does not tell its joints' positions.
+
+        Examples:
+            >>> x, y, z = robot.get_hand_position("left")
+            >>> print(f"{-x:.0f} mm in front of pib, {-y:.0f} mm to its left")
+        """
+        tool = hand_tool(arm, point, pen_length)
+        self._ensure_connected("get_hand_position()")
+        angles = self._arm_model_angles(arm, timeout)
+        return None if angles is None else forward_kinematics(arm, angles, tool)
+
+    def move_hand(
+        self,
+        arm: str,
+        xyz_mm: Union[Sequence[float], np.ndarray],
+        point: Union[str, Tool] = "index_finger",
+        pointing: Union[str, Sequence[float], np.ndarray, None] = None,
+        async_: bool = False,
+        timeout: Optional[float] = None,
+        speed: Optional[float] = None,
+        pen_length: Optional[float] = None,
+    ) -> bool:
+        """
+        Bring a point of the hand to a place.
+
+        pib3 computes the angles of the six arm joints, and the same call does
+        the same in Webots and on the real robot. The fingers stay as they
+        are: stretch the index finger to point with it.
+
+        Warning:
+            The arm takes the direct way. It keeps out of pib's own torso and
+            head, but does not know the other arm, the table or people. Begin
+            slowly (``speed=20``), and keep clear.
+
+        Args:
+            arm: ``"left"`` or ``"right"``: pib's own left and right.
+            xyz_mm: The place, in mm from the middle of the torso: x
+                **backwards** (in front of pib it is negative), y to pib's
+                right, z up. The shoulders are at z = 480.
+            point: What shall be there: ``"index_finger"`` (the tip of the
+                stretched finger), ``"palm"`` or ``"pencil_grip"``.
+            pointing: Where the finger should point, as far as the arm can:
+                ``"down"``, ``"up"``, ``"forward"``, ``"backward"``,
+                ``"left"``, ``"right"`` or a vector. None: the most
+                comfortable pose.
+            async_: If True, return right after sending. If False (default),
+                wait until the arm is there.
+            timeout: Max wait when async_=False (seconds); None = derived from
+                the speed.
+            speed: Speed of the joints in degrees/second; None =
+                ``default_speed``.
+            pen_length: Length in mm of a pen in the hand.
+
+        Returns:
+            True if the arm got there (or, with async_, if the command was
+            sent), as for :meth:`set_joints`.
+
+        Raises:
+            ValueError: if the hand cannot get there, or only through pib's
+                own body; the message says why. The arm does not move then.
+                :func:`pib3.solve_ik` answers beforehand whether a place is
+                within reach.
+            EmergencyStopError: if the emergency stop is active.
+
+        Examples:
+            >>> robot.set_joint(Joint.INDEX_LEFT, 100)
+            >>> robot.move_hand("left", [-350, -200, 400], speed=30)     # 35 cm in front
+            >>> robot.move_hand("left", [-300, -200, 700], pointing="up", speed=30)
+        """
+        target = np.asarray(xyz_mm, dtype=float).reshape(-1)
+        tool = hand_tool(arm, point, pen_length)
+        self._ensure_connected("move_hand()")
+        self._ensure_not_stopped("move_hand()")
+        start = self._arm_model_angles(arm, timeout=0)
+        if start is None:                   # with motor_mode="ros" the robot has to be asked first
+            start = self._arm_model_angles(arm, timeout=1.0)
+        if start is None:
+            hint("arm-unknown",
+                 "This robot does not tell how its arm is bent, so move_hand() cannot check whether "
+                 "the arm gets past pib's body. Begin slowly, and keep the emergency stop at hand.")
+        solution = solve_ik(arm, target, tool, pointing, start=start)
+        if not solution:
+            raise ValueError(
+                f"The {arm} hand cannot get to {np.round(target).astype(int).tolist()}: {solution.reason}. "
+                "(mm from the middle of the torso; x counts backwards, so a place in front of pib "
+                "has a negative x.)"
+            )
+        if start is not None and _way_through_body(
+            arm, np.radians(start), np.radians(solution.angles_deg), tool
+        )[0]:
+            raise ValueError(
+                f"On the direct way to {np.round(target).astype(int).tolist()} the {arm} arm would go "
+                "through pib's body. Move the hand to a place in front of pib or beside it first."
+            )
+        mirrored = self._mirrored_arm_joints()
+        return self.set_joints(
+            {name: -angle if name in mirrored else angle for name, angle in solution.angles.items()},
+            unit="deg", async_=async_, timeout=timeout, speed=speed,
+            tolerance=0.5,                  # the usual 3 degrees are 25 mm at the fingertip
+        )
+
     # --- Home Position Methods ---
 
     @property
@@ -2100,6 +2232,7 @@ class RobotBackend(ABC):
 
         Raises:
             EmergencyStopError: if the emergency stop is already active.
+            ValueError: if the trajectory names a joint that pib does not have.
 
         Examples:
             >>> trajectory = pib3.generate_trajectory("drawing.png")
@@ -2124,10 +2257,14 @@ class RobotBackend(ABC):
         self._ensure_connected("run_trajectory()")
         self._ensure_not_stopped("run_trajectory()")
 
-        # Remap the trajectory's stored frame into this backend's own joint
-        # convention, then into the backend's wire format. The remap is a no-op
-        # on Webots and for arm/head joints; it corrects finger joints on the
-        # real robot (different open/closed sign and range).
+        # Unknown joints would be left out without a word.
+        for name in trajectory.joint_names:
+            self._resolve_joint_name(name)
+        if not len(trajectory):
+            logger.warning("The trajectory has no waypoints: nothing to play.")
+            return True
+
+        # The angles as this robot's motors count them, then in its own format.
         backend_radians = self._trajectory_to_backend_radians(
             trajectory.joint_names,
             trajectory.waypoints,
@@ -2141,9 +2278,6 @@ class RobotBackend(ABC):
                 "%d trajectory values were outside the joint limits and were "
                 "clamped. trajectory.validate(robot) lists them.", n_clamped,
             )
-        if backend_radians.ndim != 2 or len(backend_radians) == 0:
-            return True
-
         self._arm_safety()
         if approach_speed is None:
             approach_speed = self._not_above_default(self.DEFAULT_APPROACH_SPEED)
@@ -2186,12 +2320,8 @@ class RobotBackend(ABC):
                          waypoints: np.ndarray) -> Tuple[np.ndarray, int]:
         """Clamp every column into its joint's limits. Returns (array, count)."""
         out = np.array(waypoints, dtype=np.float64, copy=True)
-        if out.ndim != 2:
-            return out, 0
         count = 0
         for col, name in enumerate(joint_names):
-            if col >= out.shape[1]:
-                break
             bounds = self._limits_for(name)
             if bounds is None:
                 continue
@@ -2208,60 +2338,21 @@ class RobotBackend(ABC):
         waypoints: np.ndarray,
         source_frame: Optional[str] = None,
     ) -> np.ndarray:
-        """Remap trajectory angles from their stored frame into this backend's.
-
-        Trajectories are stored in a named coordinate frame (canonical is
-        ``"webots"`` = Webots motor radians). Arm and head joints share identical
-        limits across backends, so they pass through unchanged. Finger joints
-        differ — Webots fingers run ``0 → +π/2`` (open → closed) while the real
-        robot runs ``-π/2 → +π/2`` (closed → open) — so for those the *physical*
-        open/closed fraction is preserved by mapping through percent:
-        ``source_radians → percent (source limits) → backend_radians``.
-
-        This is a no-op on the Webots backend (source limits == backend limits)
-        and for any joint whose limits already match the source frame.
+        """A trajectory's angles as this robot's motors count them.
 
         Args:
             joint_names: Joint name for each waypoint column.
-            waypoints: Array of shape (N, len(joint_names)) in source-frame radians.
-            source_frame: Name of the trajectory's coordinate frame (e.g.
-                ``"webots"`` or ``"robot"``). Unknown/None falls back to the
-                canonical ``TRAJECTORY_SOURCE_LIMITS_FILE`` (Webots).
-
-        Returns:
-            Array of the same shape in this backend's joint convention.
+            waypoints: Array of shape (N, len(joint_names)) in radians.
+            source_frame: The trajectory's ``coordinate_frame``.
         """
-        source_file = self.TRAJECTORY_FRAME_LIMITS.get(
-            (source_frame or "").lower(), self.TRAJECTORY_SOURCE_LIMITS_FILE
+        from ..trajectory import convert_waypoints
+
+        source = source_frame or "webots"
+        return convert_waypoints(
+            joint_names, waypoints, source, self.MOTOR_FRAME,
+            target_limits=self._get_joint_limits(),
+            mirrored=self._mirrored_arm_joints() if source == "model" else None,
         )
-        source = load_joint_limits(source_file)
-        target = self._get_joint_limits()
-
-        out = np.array(waypoints, dtype=np.float64, copy=True)
-        if out.ndim != 2:
-            return out
-
-        for col, name in enumerate(joint_names):
-            if col >= out.shape[1]:
-                break
-            s = source.get(name)
-            t = target.get(name)
-            if not s or not t:
-                continue
-            s_min, s_max = s.get("min"), s.get("max")
-            t_min, t_max = t.get("min"), t.get("max")
-            if s_min is None or s_max is None or t_min is None or t_max is None:
-                continue
-            # Identical limits (arm/head joints, or the Webots backend) → no-op.
-            if abs(s_min - t_min) < 1e-9 and abs(s_max - t_max) < 1e-9:
-                continue
-            s_range = s_max - s_min
-            if abs(s_range) < 1e-12:
-                continue
-            frac = (out[:, col] - s_min) / s_range
-            out[:, col] = t_min + frac * (t_max - t_min)
-
-        return out
 
     @abstractmethod
     def _execute_waypoints(

@@ -6,6 +6,7 @@ Webots run on the simulated controller of ``fake_webots``. No window opens and
 nothing makes a sound.
 """
 
+import re
 import runpy
 import sys
 import threading
@@ -50,6 +51,11 @@ def pib(monkeypatch, tmp_path):
 def run(monkeypatch, name, *arguments):
     monkeypatch.setattr(sys, "argv", [name, *arguments])
     return runpy.run_path(str(EXAMPLES / name), run_name="__main__")
+
+
+def test_the_list_of_examples_is_complete():
+    text = (EXAMPLES / "README.md").read_text(encoding="utf-8")
+    assert set(re.findall(r"\]\((\w+\.py)\)", text)) == {file.name for file in EXAMPLES.glob("*.py")}
 
 
 @pytest.mark.parametrize("demo, head", [
@@ -117,9 +123,29 @@ def test_trajectory_playback(pib, monkeypatch, capsys):
     cv2.circle(picture, (100, 100), 40, 0, 3)
     cv2.imwrite("circle.png", picture)
     run(monkeypatch, "trajectory_playback.py", "circle.png")
-    assert "saved as circle.json" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "1 strokes. circle_preview.png" in out and "saved as circle.json" in out
+    assert "22 cm in front of pib and 44 cm to its left, 56 cm above" in out
+    preview = cv2.imread("circle_preview.png", cv2.IMREAD_GRAYSCALE)
+    assert preview.min() == 0 and preview.mean() > 200
     run(monkeypatch, "trajectory_playback.py", "circle.json", "--play", "--rate", "100")
     assert "Done." in capsys.readouterr().out
+
+
+def test_hand_positions(pib, monkeypatch, capsys):
+    run(monkeypatch, "hand_positions.py", "left", "-350", "-200", "400")            # needs no robot
+    out = capsys.readouterr().out
+    assert "Within reach" in out and "elbow_left" in out
+    assert not pib.channel("elbow_left").targets
+    run(monkeypatch, "hand_positions.py", "left", "-900", "-200", "400")
+    assert "cannot get there: out of the left arm's reach" in capsys.readouterr().out
+
+    run(monkeypatch, "hand_positions.py", "right", "-350", "200", "400", "--move", "--speed", "400")
+    assert "right index_finger: x  -350   y   200   z   400 mm" in capsys.readouterr().out
+    run(monkeypatch, "hand_positions.py")
+    assert "right index finger: x  -350   y   200   z   400 mm" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        run(monkeypatch, "hand_positions.py", "left", "-350")
 
 
 def test_scan_and_draw(pib, monkeypatch, capsys):

@@ -2,10 +2,13 @@
 
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 import warnings
 import numpy as np
 from enum import Enum
+
+if TYPE_CHECKING:
+    import PIL.Image
 
 
 class ImuType(str, Enum):
@@ -445,6 +448,33 @@ class Sketch:
     def add_stroke(self, stroke: Stroke) -> None:
         """Add a stroke to the sketch."""
         self.strokes.append(stroke)
+
+    def to_image(self, size: int = 600, line_width: int = 3) -> "PIL.Image.Image":
+        """
+        Paint the strokes on a white square: what pib is going to draw.
+
+        Args:
+            size: Width and height of the image in pixels.
+            line_width: Width of the lines in pixels.
+
+        Examples:
+            >>> sketch = image_to_sketch("drawing.png")
+            >>> sketch.to_image().save("preview.png")
+        """
+        from PIL import Image, ImageDraw
+
+        image = Image.new("RGB", (size, size), "white")
+        pen = ImageDraw.Draw(image)
+        for stroke in self.strokes:
+            points = [tuple(point) for point in (stroke.points * size).tolist()]
+            if stroke.closed:
+                points += points[:1]
+            if len(points) > 1:
+                pen.line(points, fill="black", width=line_width, joint="curve")
+            for x, y in points[:1] + points[-1:]:         # round ends; a single point is a dot
+                r = line_width / 2
+                pen.ellipse((x - r, y - r, x + r, y + r), fill="black")
+        return image
 
     def to_dict(self) -> dict:
         """Convert sketch to a JSON-serializable dictionary."""

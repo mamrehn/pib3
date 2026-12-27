@@ -1,5 +1,7 @@
 """Shared pytest fixtures for pib3 tests."""
 
+import sys
+
 import pytest
 
 # Hardware scripts named like tests: they need a robot and take --host on the
@@ -23,12 +25,10 @@ def clear_module_caches():
     # Clear again after test to avoid polluting the next one
     clear_joint_limits_cache()
 
-    # Clear DH model caches (only if dh_model was imported)
-    try:
-        from pib3.dh_model import clear_caches
-        clear_caches()
-    except ImportError:
-        pass
+    # Clear DH model caches (only if dh_model was imported: that takes seconds)
+    dh_model = sys.modules.get("pib3.dh_model")
+    if dh_model is not None:
+        dh_model.clear_caches()
 
 
 @pytest.fixture(autouse=True)

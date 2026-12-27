@@ -1,20 +1,18 @@
-"""DH robot models for PIB arm kinematics.
+"""pib's arms as models of Peter Corke's Robotics Toolbox for Python.
 
-Expert-calibrated Denavit-Hartenberg parameters for the PIB humanoid robot arms.
-Based on pib_DH.py from the PIB SDK.
+The Denavit-Hartenberg parameters are those of ``pib_DH.py`` in the pib SDK. Use
+these models for what the toolbox can do and pib3 cannot: plots, Jacobians,
+other solvers. pib3 itself does not need them: :func:`pib3.solve_ik` and
+:func:`pib3.forward_kinematics` compute with the same parameters, faster, and
+know the joints' limits, pib's torso and where the fingertip is.
 
-Coordinate frames:
-    - Torso frame: The robot's torso origin. This is the frame IK targets are
-      expressed in (mm), matching the expert pib_DH.py / pib-sdk.
-    - The DH ``base`` transform places and orients the shoulder within the torso
-      frame; ``ikine_LM`` accounts for it automatically.
+The toolbox is not installed with pib3::
 
-Note on DHRobot.base property:
-    These models set ``DHRobot.base`` exactly as the expert pib_DH.py does, so a
-    target given in torso-frame mm solves to joint angles whose *degrees map
-    directly to motor commands* (no extra offset/sign). Earlier revisions omitted
-    the base and bridged via the URDF shoulder position; that dropped the base
-    orientation and produced wrong/`unreachable` solves on the real robot.
+    pip install "pib3[toolbox] @ git+https://github.com/mamrehn/pib3.git"
+
+Lengths are millimetres in the torso frame (see :mod:`pib3.kinematics`): the
+models' ``base`` puts the shoulder into it, and their ``tool`` is the middle of
+the hand.
 """
 
 from typing import Dict, Literal, Optional, Tuple
@@ -23,29 +21,39 @@ import numpy as np
 
 from ._compat import ensure_numpy2_compat
 
-# Restore numpy<2 attributes that roboticstoolbox/spatialmath reference, before
-# importing them, so this module loads under numpy >= 2.0.
+# Restore numpy<2 attributes that older toolboxes use, before importing them.
 ensure_numpy2_compat()
 
-from roboticstoolbox import DHRobot, RevoluteDH
-from spatialmath import SE3
+try:
+    from roboticstoolbox import DHRobot, RevoluteDH
+    from spatialmath import SE3
+except ImportError as exc:
+    raise ImportError(
+        f"pib3.dh_model needs the Robotics Toolbox ({exc}). Install it with: "
+        'pip install "pib3[toolbox] @ git+https://github.com/mamrehn/pib3.git". '
+        "pib3.solve_ik() and pib3.forward_kinematics() work without it."
+    ) from exc
 
+# Re-exported for backward compatibility: they do not need the toolbox.
+from .kinematics import base_to_camera, camera_to_base  # noqa: F401
+from .types import DEFAULT_MOTOR_SETTINGS, MOTOR_GROUPS  # noqa: F401
 
-# Camera transform from camera link to robot base frame (torso origin) in mm
-# From expert pib_DH.py - useful for vision-based applications
+# From the camera to the middle of the torso (mm), with the head straight: from
+# the SDK. The camera's axes are x to pib's left, y up, z forward.
 CAMERA_TRANSFORM = SE3.Tx(-91) * SE3.Tz(643.6) * SE3.Rz(-np.pi / 2) * SE3.Rx(np.pi / 2)
 
-# Default tool transform from expert pib_DH.py (in mm)
-# This represents the transform from wrist to tool tip with standard gripper
+# From the wrist to the middle of the hand (mm), from the SDK.
 DEFAULT_TOOL_TRANSFORM = SE3.Rz(-np.pi / 2) * SE3.Tz(-42.3) * SE3.Rx(np.pi / 2)
-
-# Re-exported for backward compatibility; they live in pib3.types so that
-# using them does not import roboticstoolbox.
-from .types import DEFAULT_MOTOR_SETTINGS, MOTOR_GROUPS  # noqa: E402,F401
 
 
 class PibLeft(DHRobot):
-    """DH model for PIB's left arm with calibrated parameters."""
+    """pib's left arm. ``PibLeft().fkine(q)`` takes the angles in radians.
+
+    Attributes:
+        qz: All angles 0.
+        q_observe: The hand in front of the chest, at the height of the shoulders.
+        q_rest: The arm hangs beside the body.
+    """
 
     def __init__(self, tool: Optional[SE3] = None):
         pi = np.pi
@@ -84,15 +92,13 @@ class PibLeft(DHRobot):
         self.q_rest = np.radians([-90, 90, 0, -40, 0, 0])
         self.addconfiguration("q_rest", self.q_rest)
 
-        # Base: position + orientation of the shoulder in the torso frame
-        # (exact expert pib_DH.py). IK targets are given in this torso frame
-        # (mm); ikine_LM applies the base internally.
+        # Where the shoulder is in the torso frame, and how it is turned.
         self.base = SE3.Tz(480.5) * SE3.Tx(-7.3) * SE3.Rx(pi / 2) * SE3.Tz(-160)
         self.base = SE3.Rz(pi) * self.base
 
 
 class PibRight(DHRobot):
-    """DH model for PIB's right arm with calibrated parameters."""
+    """pib's right arm, with the same attributes as :class:`PibLeft`."""
 
     def __init__(self, tool: Optional[SE3] = None):
         pi = np.pi
@@ -131,39 +137,23 @@ class PibRight(DHRobot):
         self.q_rest = np.radians([90, -90, 0, -40, 0, 0])
         self.addconfiguration("q_rest", self.q_rest)
 
-        # Base: position + orientation of the shoulder in the torso frame
-        # (exact expert pib_DH.py). IK targets are given in this torso frame
-        # (mm); ikine_LM applies the base internally.
+        # Where the shoulder is in the torso frame, and how it is turned.
         self.base = SE3.Tz(480.5) * SE3.Tx(7.3) * SE3.Rx(pi / 2) * SE3.Tz(-160)
 
 
-# Module-level caches
 _DH_ROBOT_CACHE: Dict[Tuple, DHRobot] = {}
-_SHOULDER_CACHE: Dict[str, np.ndarray] = {}
-
-# URDF link names for shoulders
-SHOULDER_LINKS = {
-    "left": "urdf_shoulder_vertical",
-    "right": "urdf_shoulder_vertical_2",
-}
 
 
 def get_dh_robot(arm: Literal["left", "right"], tool_offset: SE3) -> DHRobot:
-    """
-    Get or create a cached DH robot for the given arm and tool offset.
-
-    The robot uses the calibrated base + tool from the expert model, so a
-    target given in torso-frame mm solves to joint degrees that map directly to
-    motor commands. The drawing ``tool_offset`` (finger tip / pencil tip) is
-    composed *after* the calibrated wrist→tooltip transform.
+    """An arm whose tool is moved, as :class:`PibLeft` or :class:`PibRight`.
 
     Args:
-        arm: Which arm ("left" or "right").
-        tool_offset: Extra drawing-tool offset from the standard tooltip,
-            as an SE3 in **meters** (translation is used; converted to mm).
+        arm: ``"left"`` or ``"right"``.
+        tool_offset: From the middle of the hand to the point that is meant,
+            as an SE3 in **meters** (only its translation counts).
 
     Returns:
-        DHRobot configured with base + composed tool.
+        The model; the same object again for the same question.
     """
     tool_key = tuple(np.array(tool_offset.t).flatten().round(6))
     cache_key = (arm, tool_key)
@@ -181,62 +171,6 @@ def get_dh_robot(arm: Literal["left", "right"], tool_offset: SE3) -> DHRobot:
     return _DH_ROBOT_CACHE[cache_key]
 
 
-def get_shoulder_position(urdf_robot, arm: Literal["left", "right"]) -> np.ndarray:
-    """
-    Get the shoulder position in world frame from the URDF model.
-
-    This is needed to transform targets from URDF world coordinates to
-    DH shoulder-relative coordinates.
-
-    Args:
-        urdf_robot: URDF robot model (ERobot).
-        arm: Which arm ("left" or "right").
-
-    Returns:
-        Shoulder position [x, y, z] in meters.
-    """
-    if arm not in _SHOULDER_CACHE:
-        shoulder_link = SHOULDER_LINKS[arm]
-        q_zero = np.zeros(urdf_robot.n)
-        T_shoulder = urdf_robot.fkine(q_zero, end=shoulder_link)
-        if isinstance(T_shoulder, np.ndarray):
-            T_shoulder = SE3(T_shoulder)
-        _SHOULDER_CACHE[arm] = np.array(T_shoulder.t).flatten()
-
-    return _SHOULDER_CACHE[arm]
-
-
 def clear_caches():
-    """Clear all module-level caches (useful for testing)."""
+    """Forget the models that :func:`get_dh_robot` keeps."""
     _DH_ROBOT_CACHE.clear()
-    _SHOULDER_CACHE.clear()
-
-
-def camera_to_base(point_camera: np.ndarray) -> np.ndarray:
-    """
-    Transform a point from camera frame to robot base frame (torso origin).
-
-    Args:
-        point_camera: Point in camera frame [x, y, z] in mm.
-
-    Returns:
-        Point in robot base frame (torso origin) [x, y, z] in mm.
-    """
-    point_camera = np.asarray(point_camera).flatten()
-    point_base = CAMERA_TRANSFORM * SE3(point_camera)
-    return np.array(point_base.t).flatten()
-
-
-def base_to_camera(point_base: np.ndarray) -> np.ndarray:
-    """
-    Transform a point from robot base frame (torso origin) to camera frame.
-
-    Args:
-        point_base: Point in robot base frame (torso origin) [x, y, z] in mm.
-
-    Returns:
-        Point in camera frame [x, y, z] in mm.
-    """
-    point_base = np.asarray(point_base).flatten()
-    point_camera = CAMERA_TRANSFORM.inv() * SE3(point_base)
-    return np.array(point_camera.t).flatten()

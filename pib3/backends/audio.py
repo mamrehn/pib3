@@ -213,12 +213,38 @@ def resample_audio(
         raise ValueError(f"Sample rates must be positive, got {orig_rate} and {target_rate}")
     if orig_rate == target_rate or not len(samples):
         return samples
-    from scipy.signal import resample_poly
-
     divisor = math.gcd(orig_rate, target_rate)
-    resampled = resample_poly(
-        samples.astype(np.float64), target_rate // divisor, orig_rate // divisor)
+    resampled = _resample(samples.astype(np.float64), target_rate // divisor, orig_rate // divisor)
     return np.clip(np.rint(resampled), -32768, 32767).astype(np.int16)
+
+
+def _resample(samples: np.ndarray, up: int, down: int) -> np.ndarray:
+    """``samples`` at ``up / down`` times their rate, behind a low-pass filter.
+
+    Computes what ``scipy.signal.resample_poly`` does, but scipy would add more
+    than 100 MB to every installation.
+    """
+    # The filter, at `up` times the old rate: a sinc under a Kaiser window.
+    half = 10 * max(up, down)
+    low_pass = np.sinc(np.arange(-half, half + 1) / max(up, down)) * np.kaiser(2 * half + 1, 5.0)
+    low_pass *= up / low_pass.sum()
+
+    # A new sample is a weighted sum of `taps` old ones. The weights depend on
+    # where between two old samples it lies: there are `up` such places.
+    taps = 2 * half // up + 1
+    padded = np.zeros(taps * up)
+    padded[:2 * half + 1] = low_pass
+    weights = padded.reshape(taps, up).T
+    old = np.lib.stride_tricks.sliding_window_view(np.pad(samples, taps), taps)
+
+    count = -(-len(samples) * up // down)
+    out = np.empty(count)
+    step = max(1, 2 ** 20 // taps)
+    for begin in range(0, count, step):
+        position = np.arange(begin, min(begin + step, count)) * down - half
+        first = -(-position // up)
+        out[begin:begin + step] = np.einsum("ij,ij->i", weights[first * up - position], old[first + taps])
+    return out
 
 
 def load_audio_file(filepath: Union[str, Path, BinaryIO]) -> Tuple[np.ndarray, int]:
@@ -724,13 +750,15 @@ class RobotAudioPlayer:
         if not self._ros.is_connected:
             logger.warning("Cannot play audio on the robot: not connected.")
             return False
+        # From now on a stop() is meant for this sound too, although it takes
+        # a moment to prepare it.
+        stop, sent = self._stop_event, []
         rate = self.PLAYBACK_RATE
         samples = resample_audio(to_int16(data), sample_rate, rate)
         if not len(samples):
             return True
         pieces = _split_at_quiet_points(
             samples, int(self.PIECE_SECONDS * rate), int(self.CUT_SEARCH_SECONDS * rate))
-        stop, sent = self._stop_event, []
         done = self._sender.submit(lambda: sent.append(self._send(pieces, stop)))
         if not block:
             return True
