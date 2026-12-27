@@ -88,22 +88,99 @@ def _paper_brightness(gray: np.ndarray) -> np.ndarray:
     """The brightness that the bare paper has at every pixel.
 
     A photo is darker at one side than at the other. A bent surface follows
-    that; it begins with the picture's border, where there is paper, and goes
-    on with everything that is as bright.
+    that: it begins with some places, and goes on with everything that is as
+    bright. Paper surrounds a drawing, so it begins at the picture's border.
+    But a drawing may touch the border, or a table may be there. So there are
+    several beginnings, each with another brightness, and the surface wins
+    that fits most of the border and of the picture.
     """
-    small = cv2.resize(gray, (48, 48), interpolation=cv2.INTER_AREA).astype(float).ravel()
+    # 48 x 48 places with the brightness that most of each has: thin lines do not count.
+    places = cv2.resize(gray, (240, 240), interpolation=cv2.INTER_AREA).reshape(48, 5, 48, 5)
+    small = np.median(places, axis=(1, 3)).astype(float).ravel()
     y, x = np.mgrid[-1:1:48j, -1:1:48j].reshape(2, -1)
     terms = np.stack([np.ones_like(x), x, y, x * y, x * x, y * y], axis=1)
-    paper = np.maximum(np.abs(x), np.abs(y)) > 0.99
-    for _ in range(12):
-        surface = terms @ np.linalg.lstsq(terms[paper], small[paper], rcond=None)[0]
-        off = np.abs(small - surface)
-        now = off <= max(4.0, 4.5 * float(np.median(off[paper])))
-        if (now == paper).all() or now.sum() < 20:
-            break
-        paper = now
-    height, width = gray.shape
-    return cv2.resize(surface.reshape(48, 48).astype(np.float32), (width, height), interpolation=cv2.INTER_LINEAR)
+    inwards = np.round(23.5 * (1.0 - np.maximum(np.abs(x), np.abs(y)))).astype(int)    # 0: at the border
+    border = inwards == 0
+    levels = [*np.quantile(small[border], (0.1, 0.3, 0.5, 0.7, 0.9)), *np.quantile(small, (0.3, 0.5, 0.7, 0.9))]
+
+    def at_every_pixel(surface: np.ndarray) -> np.ndarray:
+        size = (gray.shape[1], gray.shape[0])
+        return cv2.resize(surface.reshape(48, 48).astype(np.float32), size, interpolation=cv2.INTER_LINEAR)
+
+    found = []
+    for paper in [border, *(np.abs(small - level) <= 8.0 for level in levels)]:
+        surface = None
+        for _ in range(12):
+            if paper.sum() < 20:
+                break
+            surface = terms @ np.linalg.lstsq(terms[paper], small[paper], rcond=None)[0]
+            off = np.abs(small - surface)
+            now = off <= max(4.0, 4.5 * float(np.median(off[paper])))
+            if (now == paper).all():
+                break
+            paper = now
+        if surface is not None:
+            near = np.abs(small - surface) <= 8.0
+            edge = float(near[border].mean())
+            if edge < 0.05:                               # paper within a frame begins right behind it
+                edge = max(float(near[inwards == i].mean()) for i in (1, 2, 3))
+            if near.any():                                # where there is no paper, nobody knows better
+                surface = np.clip(surface, small[near].min(), small[near].max())
+            found.append((edge + float(near.mean()), float(near.mean()), near, surface))
+    best = max(found, key=lambda one: one[0])[3]
+    lighter = [one for one in found if one[1] > 0.1 and np.median((one[3] - best)[one[2]]) > 50.0]
+    if lighter:
+        light = max(lighter, key=lambda one: one[1])[3]
+        if _is_paper(gray > at_every_pixel((best + light) / 2.0)):
+            best = light
+    return at_every_pixel(best)
+
+
+def _is_paper(bright: np.ndarray) -> bool:
+    """Whether the bright part of a picture is its paper, although much of the border is dark."""
+    border = np.concatenate([bright[0], bright[-1], bright[:, 0], bright[:, -1]])
+    if border.mean() > 0.25 and bright.mean() > 0.25:
+        return True                                       # between large dark shapes; light lines are less
+    if border.mean() > 0.4:                               # the corners around a disc: wide, but hollow
+        widest = 2.0 * float(np.max(cv2.distanceTransform(np.pad(bright, 1).astype(np.uint8), cv2.DIST_L2, 5)))
+        around, _ = cv2.findContours(bright.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        hulls = sum(cv2.contourArea(cv2.convexHull(part)) for part in around)
+        if widest > 0.12 * max(bright.shape) and bright.sum() < 0.7 * hulls:
+            return True
+    sheet = _sheet(bright, frame=0.0)
+    return sheet is not None and bool(0.6 < bright[sheet].mean() < 0.999)      # with some ink on it
+
+
+def _sheet(paper: np.ndarray, frame: float = 0.03) -> Optional[np.ndarray]:
+    """The pixels of a sheet that lies on a table, or None if the picture shows no table.
+
+    Args:
+        paper: Which pixels are as bright as paper.
+        frame: A narrower strip around the paper is no table but a drawn
+            frame; as a share of the picture.
+    """
+    size = max(paper.shape)
+    across = max(3, round(0.04 * size))                   # lines may cut the paper in pieces
+    whole = cv2.morphologyEx(paper.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((across, across), np.uint8))
+    around, _ = cv2.findContours(whole, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not around:
+        return None
+    hull = cv2.convexHull(max(around, key=cv2.contourArea))
+    area, (_, (width, height), _) = cv2.contourArea(hull), cv2.minAreaRect(hull)
+    corners = len(cv2.approxPolyDP(hull, 0.015 * size, True))
+    if area < max(0.2 * paper.size, 0.8 * width * height) or corners > 6:       # round: within a ring
+        return None
+    sheet = cv2.fillConvexPoly(np.zeros(paper.shape, np.uint8), hull, 1)
+    # A table shows at two sides at least, and along all of them. Paper that is
+    # only here and there at a side lies between large letters.
+    sides = [float(side.mean()) for side in (sheet[0], sheet[-1], sheet[:, 0], sheet[:, -1])]
+    if sum(share < 0.1 for share in sides) < 2 or any(0.1 <= share < 0.6 for share in sides):
+        return None
+    beside = cv2.distanceTransform(np.pad(1 - sheet, 1), cv2.DIST_L2, 5)
+    if 1.7 * float(np.max(beside)) <= frame * size:
+        return None
+    edge = max(1, round(0.005 * size))                    # neither paper nor table
+    return cv2.erode(sheet, np.ones((2 * edge + 1, 2 * edge + 1), np.uint8)) > 0
 
 
 def _find_ink(gray: np.ndarray, threshold: Union[int, float, str], auto_foreground: bool) -> np.ndarray:
@@ -117,10 +194,17 @@ def _find_ink(gray: np.ndarray, threshold: Union[int, float, str], auto_foregrou
     contrast = _paper_brightness(gray) - gray
     few = -min(20, contrast.size)                         # single wrong pixels do not count
     dark, light = (float(np.partition(c, few, axis=None)[few]) for c in (contrast, -contrast))
+    off = np.abs(contrast)
+    bare = off[off <= 0.5 * max(dark, light)]             # paper, even if there is little of it
+    noise = float(np.percentile(bare, 25)) / 0.32 if bare.size else 0.0
     if auto_foreground and light > dark:
         contrast, dark = -contrast, light                 # light lines on a dark ground
-    noise = float(np.percentile(np.abs(contrast), 25)) / 0.32
-    return contrast > max(30.0, 6.0 * noise, 0.3 * dark)
+    ink = contrast > max(30.0, 6.0 * noise, 0.3 * dark)
+    if noise > 0.3:                                       # a photo: it may show the table, too
+        sheet = _sheet(np.abs(contrast) <= max(15.0, 5.0 * noise))
+        if sheet is not None and (ink & sheet).any():
+            return ink & sheet
+    return ink
 
 
 # ==================== lines and shapes ====================
@@ -181,8 +265,8 @@ def _split(ink: np.ndarray, trace: str) -> Tuple[np.ndarray, np.ndarray, np.ndar
         (centre lines, shapes, thickness): two masks, and for every pixel how
         thick the ink is there.
     """
-    pixels = ink.astype(np.uint8)
-    inside = cv2.distanceTransform(pixels, cv2.DIST_L2, 5)
+    # Beyond the picture there is no ink: a line along its border is not thicker than others.
+    inside = cv2.distanceTransform(np.pad(ink, 1).astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1]
     thickness = np.maximum(2.0 * inside - 1.0, 0.0)
     if trace == "outline":
         return np.zeros_like(ink), ink, thickness

@@ -38,10 +38,10 @@ def farthest(sketch, image, margin=0.05):
 
     In both directions: nothing invented, and nothing left out.
     """
-    size = max(image.shape[:2])
+    height, width = image.shape[:2]
+    size, scale = max(height, width), 1 - 2 * margin
     painted = np.array(sketch.to_image(size=size, line_width=1).convert("L")) < 128
-    shape = np.array([[size * (1 - 2 * margin) / size, 0, margin * size],
-                      [0, size * (1 - 2 * margin) / size, margin * size]])
+    shape = np.array([[scale, 0, (size - scale * width) / 2], [0, scale, (size - scale * height) / 2]])
     ink = cv2.warpAffine((image < 128).astype(np.uint8), shape, (size, size)) > 0
     far = [cv2.distanceTransform((~mask).astype(np.uint8), cv2.DIST_L2, 5) for mask in (ink, painted)]
     return float(far[0][painted].max()), float(far[1][ink].max())
@@ -160,6 +160,112 @@ def test_light_lines_on_a_dark_ground():
     assert len(image_to_sketch(image)) == 1
     assert len(image_to_sketch(image, ImageConfig(threshold=128))) == 1
     assert len(image_to_sketch(image, ImageConfig(threshold=128, auto_foreground=False))[0]) > 2
+
+
+def cut_out(image):
+    """The picture without the empty paper around the drawing."""
+    rows, columns = np.nonzero(image < 128)
+    return image[rows.min():rows.max() + 1, columns.min():columns.max() + 1]
+
+
+@pytest.mark.parametrize("light_on_dark", [False, True])
+def test_a_drawing_may_reach_the_border(light_on_dark):
+    """What the border shows most of was taken for the paper, and often nothing was left."""
+    image = cut_out(house(8))
+    sketch = image_to_sketch(255 - image if light_on_dark else image)
+    assert len(sketch) <= 5
+    invented, left_out = farthest(sketch, image)
+    assert invented <= 3 and left_out <= 11
+
+
+def test_a_shape_cut_off_by_the_border():
+    image = drawn(((60, 200), (120, 130)), ((60, 260), (200, 480)), thickness=5)
+    cv2.circle(image, (330, 60), 150, 60, -1)
+    sketch = image_to_sketch(image)
+    assert sorted(stroke.closed for stroke in sketch) == [False, False, True]
+    assert farthest(sketch, image)[0] <= 2
+
+
+@pytest.mark.parametrize("light_on_dark", [False, True])
+def test_a_drawing_that_fills_the_picture(light_on_dark):
+    """There is more ink than paper; a disc has no empty corner of its own."""
+    disc = paper(400, 400)
+    cv2.circle(disc, (200, 200), 199, 0, -1)
+    sketch = image_to_sketch(255 - disc if light_on_dark else disc)
+    assert len(sketch) == 1 and sketch.total_length() == pytest.approx(0.9 * np.pi, rel=0.03)
+
+    letters = paper(400, 700)
+    cv2.putText(letters, "PIB", (20, 330), cv2.FONT_HERSHEY_SIMPLEX, 10, 0, 60)
+    around = 0 if light_on_dark else 60                    # tight: nobody could say what is paper
+    letters = np.pad(cut_out(letters), 60 - around, constant_values=255)
+    sketch = image_to_sketch(255 - letters if light_on_dark else letters)
+    assert len(sketch) == 6, "three letters and three holes"
+    assert farthest(sketch, letters)[0] <= 3
+
+
+@pytest.mark.parametrize("thickness", [2, 6, 14])
+def test_a_frame_is_a_line_like_others(thickness):
+    """A frame right at the border was taken for the paper."""
+    image = house(6)
+    cv2.rectangle(image, (0, 0), (599, 599), 0, 2 * thickness - 1)      # half of it is outside
+    sketch = image_to_sketch(image)
+    alone = image_to_sketch(house(6))
+    assert len(sketch) == len(alone) + 1
+    assert sketch.total_length() - alone.total_length() == pytest.approx(0.9 * 4, abs=0.1)
+    grid = drawn(((0, 300), (600, 300)), ((300, 0), (300, 600)), thickness=8)
+    cv2.rectangle(grid, (0, 0), (599, 599), 0, 15)
+    assert image_to_sketch(grid).total_length() == pytest.approx(0.9 * 6, abs=0.15)
+
+
+def test_a_line_along_the_border_is_not_thicker_than_others():
+    image = paper()
+    image[:24] = 0
+    assert [len(stroke) for stroke in image_to_sketch(image)] == [2]
+
+
+@pytest.mark.parametrize("table", [40, 120])
+def test_the_table_around_a_sheet_is_left_out(table):
+    """Every line was drawn twice, and the edge of the sheet with it."""
+    sheet = 255 - (255 - house(6)) // 8 * 7                                # black is never black
+    turned = cv2.getRotationMatrix2D((300, 300), 5, 0.7)
+    image = photo(cv2.warpAffine(sheet, turned, (600, 600), borderValue=table), noise=3)
+    sketch = image_to_sketch(image)
+    alone = image_to_sketch(house(6))
+    assert len(sketch) <= len(alone) + 1
+    assert sketch.total_length() == pytest.approx(0.7 * alone.total_length(), rel=0.05)
+    # An empty card is a drawing itself: light on dark.
+    card = np.pad(paper(300, 300), 100, constant_values=table)
+    assert [len(stroke) for stroke in image_to_sketch(card)] == [4]
+
+
+def test_a_wooden_table_is_left_out():
+    """The grain of the wood was drawn."""
+    y, x = np.mgrid[0:600, 0:600]
+    wood = (145 + 14 * np.sin(y / 6 + 2.5 * np.sin(x / 90))).astype(np.uint8)
+    turned = cv2.getRotationMatrix2D((300, 300), 5, 0.7)
+    sheet = cv2.warpAffine(house(6), turned, (600, 600), flags=cv2.INTER_NEAREST, borderValue=1)
+    sketch = image_to_sketch(photo(np.where(sheet == 1, wood, sheet), noise=3))
+    alone = image_to_sketch(house(6))
+    assert len(sketch) <= len(alone) + 1
+    assert sketch.total_length() == pytest.approx(0.7 * alone.total_length(), rel=0.05)
+
+
+@pytest.mark.parametrize("cut_off", [0, 560])
+def test_a_ring_that_fills_a_photo_is_no_table(cut_off):
+    """The paper inside was taken for a sheet, and the ring for the table around it."""
+    ring = paper(300, 300)
+    cv2.circle(ring, (150, 150), 140, 0, 20)
+    sketch = image_to_sketch(photo(ring, noise=3)[:, cut_off:])
+    assert len(sketch) <= 2 and sketch.total_length() > 1.8
+
+
+def test_half_a_disc_that_fills_the_picture():
+    """The corners beside it were drawn instead."""
+    half = paper(400, 400)
+    cv2.circle(half, (200, 200), 199, 0, -1)
+    sketch = image_to_sketch(half[:, :220])
+    assert len(sketch) == 1 and sketch[0].closed
+    assert farthest(sketch, half[:, :220])[0] <= 3
 
 
 def test_empty_paper_has_no_lines():

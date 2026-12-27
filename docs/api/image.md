@@ -53,7 +53,9 @@ graph LR
 
 1. **What is drawn?** pib3 estimates how bright the bare paper is at every place,
    also if one side of a photo is darker. What is clearly darker counts as drawn.
-   On a dark ground it looks for light lines instead.
+   On a dark ground it looks for light lines instead. The drawing may reach the
+   border of the picture. If a photo shows the table around the sheet, the table
+   is left out; a frame around a drawing is drawn.
 2. **Lines and shapes.** Where the drawing is about as thick as a pen stroke, it is
    a line; where it is much thicker, it is a filled shape. Both can be parts of the
    same figure, as in an arrow with a filled head.

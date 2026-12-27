@@ -86,7 +86,7 @@ class ImageConfig:
     Attributes:
         threshold: What counts as drawn. "auto" (default): whatever is clearly
             darker than the paper around it, also in a photo that is darker at
-            one side. Or a brightness from 0 (black) to 255 (white): all that
+            one side or shows the table around the sheet. Or a brightness from 0 (black) to 255 (white): all that
             is darker.
         auto_foreground: Also find light lines on a dark ground, as on a
             blackboard. False: only dark lines count.

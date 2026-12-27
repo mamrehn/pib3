@@ -58,7 +58,7 @@ the quickest way to see what is missing.
 |------------|---------------|
 | line drawings, writing, icons, logos | photos of people or landscapes |
 | dark on light, or light on dark | lines that are hardly darker than the paper |
-| a photo that shows only the sheet | a photo with the table around the sheet: cut that off first |
+| a photo of a sheet, also with a plain table around it | a sheet on a patterned cloth, or on a table nearly as light as the paper: cut the picture to the sheet first |
 
 ### If the strokes are not what you want
 
