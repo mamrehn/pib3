@@ -313,19 +313,40 @@ def test_two_robots_share_one_hook(fake_pynput):
 # ==================== Ctrl+C ====================
 
 
-def test_ctrl_c_freezes_before_the_interrupt(robot):
-    previous = signal.getsignal(signal.SIGINT)
+@pytest.fixture
+def interrupts():
+    """Ctrl+C as in a terminal; a program in the background starts with it ignored."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, before)
+
+
+def wait_for_stop(robot):
+    deadline = time.monotonic() + 2
+    while not robot.stopped and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return robot.stopped and robot.stop_reason == "Ctrl+C"
+
+
+def test_ctrl_c_freezes_before_the_interrupt(robot, interrupts):
     try:
         assert SigintGuard.add(robot._estop_token, lambda: robot.stop(reason="Ctrl+C"))
         with pytest.raises(KeyboardInterrupt):
             SigintGuard._handler(signal.SIGINT, None)
-        deadline = time.monotonic() + 2
-        while not robot.stopped and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert robot.stopped and robot.stop_reason == "Ctrl+C"
+        assert wait_for_stop(robot)
     finally:
         SigintGuard.remove(robot._estop_token)
-    assert signal.getsignal(signal.SIGINT) == previous
+    assert signal.getsignal(signal.SIGINT) == signal.default_int_handler
+
+
+def test_ctrl_c_freezes_a_program_that_ignores_it(robot, interrupts):
+    """``python robot.py &`` starts with Ctrl+C ignored: it goes on, the motors stop."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    assert SigintGuard.add(robot._estop_token, lambda: robot.stop(reason="Ctrl+C"))
+    SigintGuard._handler(signal.SIGINT, None)
+    assert wait_for_stop(robot)
+    SigintGuard.remove(robot._estop_token)
+    assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
 
 
 # ==================== remote stop ====================
@@ -520,6 +541,7 @@ def test_real_ctrl_c_still_cancels_the_program(tmp_path):
         import os, signal, sys, threading, time
         from tests.test_safety import MemoryBackend
         from pib3 import Joint
+        signal.signal(signal.SIGINT, signal.default_int_handler)   # pytest may run in the background
         robot = MemoryBackend()
         if sys.argv[1] == "moved":
             robot.set_joint(Joint.ELBOW_LEFT, 80.0, async_=True)
@@ -537,7 +559,6 @@ def test_real_ctrl_c_still_cancels_the_program(tmp_path):
         out = subprocess.run([sys.executable, str(script), mode], cwd=root, env=env,
                              capture_output=True, text=True, timeout=30).stdout
         assert f"INTERRUPTED halts={halts}" in out, out
-
 
 
 def test_the_button_shows_the_stop_is_armed_and_lists_what_works(robot, monkeypatch):

@@ -29,3 +29,12 @@ def clear_module_caches():
         clear_caches()
     except ImportError:
         pass
+
+
+@pytest.fixture(autouse=True)
+def forget_robots():
+    """No robot of an earlier test may still listen for Ctrl+C."""
+    yield
+    from pib3.safety import SigintGuard
+    for token in list(SigintGuard._callbacks):
+        SigintGuard.remove(token)
