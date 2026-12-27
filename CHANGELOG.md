@@ -2,17 +2,98 @@
 
 ## Unreleased
 
-### Webots: `go_home()` ends in the real robot's rest pose
+Existing programs keep working. What behaves differently is marked **changed**.
 
-- In Webots `go_home()` used to drive every joint to the proto zero, which
-  holds the arms raised in a V. On the real robot the same call ends with the
-  arms hanging beside the body, so a script tried in the simulator started
-  from a different pose than on the robot. Webots now homes the arm joints to
-  the hanging pose (`WebotsBackend.HOME_POSE_RAD`: shoulders ±90°, elbows
-  −45°); every other joint still homes to 0 rad, and `home_percent` reports
-  the new pose.
-- The proto zero is unchanged, so `set_joint()` and trajectories in radians,
-  degrees or percent move to the same positions as before.
+### `go_home()` is the robot's rest pose
+
+- **Changed on the real robot:** `go_home()` moves to the robot's own rest
+  pose, `Startup/Resting` in Cerebra: the one pib takes when its motor current
+  is switched on. It used to move every joint to 0 degrees, the pose that
+  Cerebra calls "Calibration": in pib's arm model both arms point sideways
+  there. A robot without a stored rest pose still goes to 0, and pib3 says so.
+- **Changed in Webots:** the arms hang down (`WebotsBackend.HOME_POSE_RAD`)
+  instead of being raised in a V. The zero of `set_joint()` is unchanged.
+
+### New
+
+- **`robot.diagnose()` on the real robot**, and the command `pib3-diagnose`:
+  prints what is wrong with the network, the motors and their power, the
+  emergency stop, the camera, the AI models and the microphone, and what to do.
+- **`PIB3_HOST`:** `Robot()` without an address, the tools and the examples use
+  this environment variable. The old default address remains the last resort.
+- **`robot.sleep(seconds)`** waits like `time.sleep()`, in Webots in simulated
+  time, and ends early with `False` on an emergency stop:
+  `while robot.sleep(0.05): ...`
+- **Camera:** `frame.save("picture.jpg")`, `frame.age`, a loop over new images
+  with `for frame in robot.camera.frames()`, `get_frame(new=True)`. A camera
+  that stopped no longer hands out its last image forever (`max_age`).
+- **AI results:** body and hand points have names (`pose.left_wrist`,
+  `hand.get_keypoint("thumb_tip")`); `FingerAngles.to_joints()`
+  turns the angles of a seen hand into positions for pib's fingers.
+- **Sound:** `robot.stop_audio()`, `robot.set_volume(percent)`, and the voices
+  of the robot, `speak(..., voice="F2")`.
+- **Joint groups** wherever joints are named: `robot.get_joints("left_arm")`,
+  `robot.set_motor_settings("head", ...)`.
+- `robot.motors_powered`, `Robot(low_latency=...)`,
+  `RealRobotBackend.from_config(...)`, a `progress_callback` for
+  `generate_trajectory()`.
+- **`robot.ros`** (`RosConnection`) for own topics and services: `subscribe`,
+  `publish`, `call`. Failures raise `ServiceError`, which says whether the
+  robot refused or did not answer. `subscribe_*()` return a `Subscription` that
+  works with `with` and counts dropped messages.
+
+### Real robot: connection
+
+- A connection that breaks comes back by itself, with its subscriptions.
+  `connect()` after `disconnect()` works, two robots in one program work, and
+  `disconnect()` leaves no thread behind.
+- "Cannot reach the robot" now says whether the address, the network or
+  rosbridge is the reason. Commands before `connect()` raise `ConnectionError`
+  instead of returning `False` silently.
+- Several listeners on one topic no longer remove each other. A slow callback
+  gets the newest image instead of a growing backlog, may move the robot, and
+  is reported when it raises an error.
+
+### Real robot: motors
+
+- **Changed:** connecting no longer sets all 26 servos to 150 deg/s, and
+  `disconnect()` restores the speeds set in Cerebra. Another program's running
+  move keeps its speed.
+- A blocking move returns when the joint has arrived, also in
+  `motor_mode="ros"`, which used to return at once. An emergency stop
+  interrupts a command that waits for the robot.
+- `set_motor_settings()` changes only the settings you name. It used to
+  overwrite the others with defaults, or with zeros.
+- If the motors have no power, the first movement says so and names the switch.
+
+### Real robot: sound
+
+- Long recordings and texts arrive completely; texts are spoken once and in
+  order. A blocking `speak()` waits until the text is over, and a program that
+  ends still says its last words. A program that crashes stops talking.
+- Recording works with microphones of other sample rates, has the length you
+  asked for, and says so if there is no microphone.
+
+### Webots
+
+- Worlds that were saved with moved joints work: positions are absolute again,
+  and left and right are no longer mirrored.
+- Two robots in one world, and `disconnect()` followed by `connect()`, work.
+- The simulated hand model works with mediapipe 1.x.
+
+### Fixed examples and documentation
+
+- Loops that turn the head towards something started from the last target and
+  ran away, or turned the wrong way. They start from the measured position now.
+- `trajectory_playback.py` never ran. Every example and every piece of code on
+  the documentation pages is now checked by the tests.
+- The API pages, both tutorials about the robot, the quick start and the README
+  are rewritten.
+
+### Dependencies
+
+- `scipy` is named directly (it was installed by `roboticstoolbox-python`), and
+  the extra `audio` needs `piper-tts>=1.3.0`.
 
 ## 0.3.1 (2026-11-30)
 

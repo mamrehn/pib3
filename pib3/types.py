@@ -135,14 +135,20 @@ def resolve_model_name(model: Union["AIModel", str], stacklevel: int = 2) -> str
 
 
 class Joint(str, Enum):
-    """PIB robot joint names for IDE tab completion.
+    """The 26 joints of pib. Type ``Joint.`` and your editor lists them.
 
-    Use these enum values instead of strings for better IDE support:
+    In percent, 0 is one end of a joint's range and 100 the other:
+
+    - ``TURN_HEAD``: 0 left, 100 right (as pib sees it)
+    - elbows: 0 stretched, 100 bent
+    - fingers and thumbs (``..._STRETCH``): 0 bent, 100 stretched
+
+    The joint's name as text works, too: ``"elbow_left"``.
+
+    Examples:
         >>> robot.set_joint(Joint.ELBOW_LEFT, 50.0)
         >>> robot.get_joint(Joint.SHOULDER_VERTICAL_RIGHT)
-
-    String values still work for backward compatibility:
-        >>> robot.set_joint("elbow_left", 50.0)  # Also valid
+        >>> robot.set_joint("elbow_left", 50.0)
     """
 
     # Head

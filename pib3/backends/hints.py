@@ -20,10 +20,11 @@ The rule for anything added here:
 """
 
 import logging
+from typing import List, Set
 
 logger = logging.getLogger(__name__)
 
-_seen = set()
+_seen: Set[str] = set()
 
 #: Width of the separator lines. Wide enough to stand out in the Webots
 #: console, which interleaves messages from every robot in the world.
@@ -42,6 +43,27 @@ def hint(key: str, message: str) -> None:
         return
     _seen.add(key)
     logger.warning("\n%s\npib3 hint: %s\n%s", _RULE, message, _RULE)
+
+
+class Report:
+    """The lines of ``diagnose()``: what was checked, and what to do about it."""
+
+    def __init__(self, title: str) -> None:
+        self._title = title
+        self._lines: List[str] = []
+
+    def row(self, label: str, value: object, fix: str = "") -> None:
+        """Add a line, with the way out below it if something is wrong."""
+        self._lines.append(f"  {label:<26} {value}")
+        if fix:
+            self._lines.append(f"  {'':<26} -> {fix}")
+
+    def show(self) -> str:
+        """Print the report and return its text."""
+        rule = "=" * 70
+        text = "\n".join(["", rule, self._title, rule, *self._lines, rule, ""])
+        print(text)
+        return text
 
 
 def reset_hints() -> None:

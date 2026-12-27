@@ -9,12 +9,15 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Dict, List, Literal, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union,
+)
 
 import numpy as np
 import yaml
 
-from ..types import Joint, HandPose
+from .._threads import BackgroundWorker, wait
+from ..types import Joint, HandPose, MOTOR_GROUPS
 from ..safety import (
     DEFAULT_STOP_KEYS,
     EmergencyStopError,
@@ -27,22 +30,27 @@ from ..safety import (
 )
 from .hints import hint
 from .audio import (
+    AudioData,
     AudioOutput,
     AudioInput,
     AudioDevice,
+    DeviceType,
     LocalAudioPlayer,
     LocalAudioRecorder,
     PiperTTS,
+    find_audio_device,
     load_audio_file,
     save_audio_file,
-    resample_audio,
-    list_audio_input_devices,
-    list_audio_output_devices,
+    to_int16,
+    list_audio_devices,
     get_default_audio_input_device,
     get_default_audio_output_device,
+    DEFAULT_PIPER_VOICE,
     DEFAULT_SAMPLE_RATE,
-    HAS_SOUNDDEVICE,
 )
+
+if TYPE_CHECKING:
+    from ..trajectory import Trajectory
 
 logger = logging.getLogger(__name__)
 
@@ -52,17 +60,20 @@ UnitType = Literal["percent", "rad", "deg"]
 # Type alias for motor name (accepts both str and Joint enum)
 MotorNameType = Union[str, Joint]
 
+# One joint, a group from MOTOR_GROUPS ("left_arm"), or several of these
+JointsType = Union[MotorNameType, Iterable[MotorNameType]]
+
 # Spellings people actually type. Anything else raises instead of silently
 # falling back to percent, which used to turn unit="degree" into a percent
 # command without any message.
-_UNIT_ALIASES = {
+_UNIT_ALIASES: Dict[str, UnitType] = {
     "percent": "percent", "%": "percent", "pct": "percent",
     "deg": "deg", "degree": "deg", "degrees": "deg", "°": "deg",
     "rad": "rad", "radian": "rad", "radians": "rad",
 }
 
 
-def normalize_unit(unit: str) -> str:
+def normalize_unit(unit: str) -> UnitType:
     """Return ``"percent"``, ``"deg"`` or ``"rad"`` for any accepted spelling.
 
     Raises:
@@ -137,10 +148,10 @@ def load_joint_limits(filename: str) -> Dict[str, Dict[str, float]]:
         logger.warning(f"Joint limits config not found: {config_path}")
         return {}
 
-    with open(config_path, "r") as f:
-        data = yaml.safe_load(f)
+    with open(config_path, encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
 
-    return data.get("joints", {})
+    return data.get("joints") or {}
 
 
 def clear_joint_limits_cache() -> None:
@@ -175,7 +186,7 @@ class RobotBackend(ABC):
         - WebotsBackend: Webots simulator
         - RealRobotBackend: Real robot via rosbridge
 
-    Example:
+    Examples:
         >>> from pib3 import Joint
         >>> with backend as robot:
         ...     # Set a single joint (percentage: 0%=min, 100%=max of calibrated range)
@@ -230,10 +241,9 @@ class RobotBackend(ABC):
     DEFAULT_HOME_SPEED: Optional[float] = None
 
     # Rest pose that go_home() drives to, in radians per motor; motors not
-    # listed go to 0 rad. On the real robot 0 rad (servo zero) already is the
-    # rest pose, arms hanging beside the body. A backend whose zero differs
-    # (Webots: arms raised in a V) lists the joints that need another value,
-    # so go_home() ends in the same pose everywhere.
+    # listed go to 0 rad. pib's arms point sideways at 0 rad, so each robot
+    # needs its own values: Webots lists them here, the real robot
+    # is asked for its rest pose (see _home_pose).
     HOME_POSE_RAD: Dict[str, float] = {}
 
     # Speed (deg/s) for every motion command that passes no ``speed``. None
@@ -305,16 +315,19 @@ class RobotBackend(ABC):
         self._estop_armed = False
         self._default_speed: Optional[float] = self.DEFAULT_SPEED
 
-        # Unified audio system
-        self._audio_output: AudioOutput = AudioOutput.LOCAL
-        self._audio_input: AudioInput = AudioInput.LOCAL
+        # Audio. Output and input: None = the backend's default.
+        self._audio_output: Optional[AudioOutput] = None
+        self._audio_input: Optional[AudioInput] = None
         self._local_player: Optional[LocalAudioPlayer] = None
         self._local_recorder: Optional[LocalAudioRecorder] = None
-        self._tts: Optional[PiperTTS] = None
+        self._tts: Dict[str, PiperTTS] = {}            # voice name -> engine
+        # speak() calls run one after the other, also those with block=False.
+        self._speech = BackgroundWorker("pib3 speech")
+        self._local_volume = 1.0                       # what plays on this computer
 
         # Device selection (None = system default)
-        self._output_device: Optional[Union[int, str, AudioDevice]] = None
-        self._input_device: Optional[Union[int, str, AudioDevice]] = None
+        self._output_device: Optional[AudioDevice] = None
+        self._input_device: Optional[AudioDevice] = None
 
     def _get_joint_limits(self) -> Dict[str, Dict[str, float]]:
         """Get joint limits for this backend."""
@@ -417,18 +430,42 @@ class RobotBackend(ABC):
 
     @abstractmethod
     def connect(self) -> None:
-        """Establish connection to the backend."""
+        """
+        Connect to the robot or the simulation.
+
+        ``with`` does this, and disconnects at the end of the block, also
+        after an error. Does nothing if this object is connected already.
+
+        Raises:
+            ConnectionError: if the robot cannot be reached; the message says
+                what to check.
+            ImportError: for Webots, if Webots did not start this program.
+
+        Examples:
+            >>> with Robot(host="172.26.34.149") as robot:
+            ...     robot.set_joint(Joint.ELBOW_LEFT, 50.0)
+            >>>
+            >>> robot = Robot(host="172.26.34.149")    # without "with"
+            >>> robot.connect()
+            >>> robot.set_joint(Joint.ELBOW_LEFT, 50.0)
+            >>> robot.disconnect()
+        """
         ...
 
     @abstractmethod
     def disconnect(self) -> None:
-        """Close connection to the backend."""
+        """
+        End the connection.
+
+        Waits up to 5 seconds for what pib is still saying or playing
+        (``block=False``). Safe to call more than once.
+        """
         ...
 
     @property
     @abstractmethod
     def is_connected(self) -> bool:
-        """Check if connected to the backend."""
+        """Whether this object is connected."""
         ...
 
     def __enter__(self) -> "RobotBackend":
@@ -442,11 +479,12 @@ class RobotBackend(ABC):
         The servo bricklets run every move on their own. Without the freeze,
         a crash or Ctrl+C in the middle of a slow move would leave the arm
         travelling to its old target after the program had already ended.
-        A normal exit (or ``sys.exit()``) lets the last commands finish.
+        A normal exit (or ``sys.exit()``) lets the last commands and the last
+        words finish; the emergency stop works until then.
         """
+        crashed = exc_type is not None and not issubclass(exc_type, SystemExit)
         try:
-            if (exc_type is not None and not issubclass(exc_type, SystemExit)
-                    and self._estop_armed and self.is_connected):
+            if crashed and self._estop_armed and self.is_connected:
                 try:
                     self._halt_motion()
                 except Exception as exc:  # never mask the user's exception
@@ -457,15 +495,70 @@ class RobotBackend(ABC):
                         "connected; pib3 froze the motors where they are.",
                         exc_type.__name__,
                     )
+            if crashed:
+                self._drop_audio()
         finally:
-            self._deactivate_safety()
-            self.disconnect()
+            try:
+                self.disconnect()
+            finally:
+                self._deactivate_safety()
+
+    #: What to write in a program that forgot to connect.
+    CONNECT_EXAMPLE = "robot.connect()"
+
+    def _ensure_connected(self, action: str) -> None:
+        """Raise if the program never connected: the call could only do nothing."""
+        if not self.is_connected:
+            raise ConnectionError(
+                f"{action} needs a connection, and connect() was not called. "
+                f"Use {self.CONNECT_EXAMPLE}."
+            )
+
+    def sleep(self, seconds: float) -> bool:
+        """
+        Wait, like ``time.sleep()``, but in a way that suits a robot.
+
+        In Webots the simulation goes on meanwhile; ``time.sleep()`` would
+        freeze it. An emergency stop ends the wait at once.
+
+        Args:
+            seconds: How long to wait; in Webots simulated time.
+
+        Returns:
+            True after the full time; False if the emergency stop is active
+            or Webots ended the simulation.
+
+        Examples:
+            >>> robot.set_joint(Joint.TURN_HEAD, 80.0)
+            >>> robot.sleep(2.0)              # look there for two seconds
+            >>> robot.set_joint(Joint.TURN_HEAD, 50.0)
+        """
+        seconds = _check_number("seconds", seconds)
+        if self._stopped:
+            # Stopped already: let the time pass, so that a loop does not spin.
+            time.sleep(max(0.0, seconds))
+            return False
+        return not wait(self._stop_event, seconds)
+
+    def _clock(self) -> float:
+        """Seconds on the clock that motion runs on (Webots: simulated time)."""
+        return time.monotonic()
 
     # --- Argument helpers ---
 
     def _resolve_joint_name(self, name: MotorNameType) -> str:
         """Canonical motor name for ``name``; raises with a suggestion on typos."""
         return resolve_joint_name(name, self.MOTOR_NAMES)
+
+    def _resolve_joint_names(self, joints: JointsType) -> List[str]:
+        """Motor names of a joint, of a group such as "left_arm", or of several."""
+        names: List[str] = []
+        for joint in [joints] if isinstance(joints, str) else joints:
+            group = MOTOR_GROUPS.get(joint.strip().lower()) if isinstance(joint, str) else None
+            for name in group or [self._resolve_joint_name(joint)]:
+                if name not in names:
+                    names.append(name)
+        return names
 
     def _to_radians(self, name: str, value: float, unit: str) -> float:
         if unit == "percent":
@@ -568,43 +661,95 @@ class RobotBackend(ABC):
         """
         return AudioOutput.LOCAL
 
-    def set_audio_output(self, output: AudioOutput) -> None:
+    def set_audio_output(self, output: Union[AudioOutput, str, None]) -> None:
         """
-        Set the default audio output destination.
+        Set where this robot object plays audio when a call does not say.
 
         Args:
-            output: AudioOutput.LOCAL, AudioOutput.ROBOT, or AudioOutput.LOCAL_AND_ROBOT.
+            output: AudioOutput.LOCAL, AudioOutput.ROBOT or
+                AudioOutput.LOCAL_AND_ROBOT; None = the backend's default.
 
-        Example:
-            >>> robot.set_audio_output(AudioOutput.ROBOT)
-            >>> robot.speak("Hello")  # Plays on robot
+        Examples:
+            >>> robot.set_audio_output(AudioOutput.LOCAL)
+            >>> robot.speak("Hallo")  # on this computer
         """
-        self._audio_output = output
+        self._audio_output = None if output is None else self._coerce_output(output)
+
+    def set_volume(self, percent: float) -> bool:
+        """
+        Set how loud pib speaks and plays sounds.
+
+        On the real robot this is the volume of its loudspeaker, for all
+        programs, and it stays when this one has ended. In Webots it applies
+        to what this program plays on your computer.
+
+        Args:
+            percent: 0 (silent) to 100 (as loud as it gets).
+
+        Returns:
+            True if the volume was changed. False, with the reason in the
+            log, if the robot did not change it.
+
+        Raises:
+            ValueError: if ``percent`` is not a number from 0 to 100.
+
+        Examples:
+            >>> robot.set_volume(40)
+            >>> robot.speak("Jetzt bin ich leiser.")
+        """
+        self._local_volume = self._check_volume(percent) / 100
+        return True
+
+    @staticmethod
+    def _check_volume(percent: float) -> float:
+        try:
+            value = float(percent)
+        except (TypeError, ValueError):
+            value = math.nan
+        if isinstance(percent, bool) or not 0 <= value <= 100:
+            raise ValueError(f"The volume goes from 0 to 100, got {percent!r}.")
+        return value
+
+    @staticmethod
+    def _coerce_output(output: Union[AudioOutput, str]) -> AudioOutput:
+        try:
+            return AudioOutput(output)
+        except ValueError:
+            raise ValueError(
+                f"Unknown audio output {output!r}. Use AudioOutput.LOCAL, "
+                f"AudioOutput.ROBOT or AudioOutput.LOCAL_AND_ROBOT."
+            ) from None
+
+    def _resolve_output(self, output: Union[AudioOutput, str, None]) -> AudioOutput:
+        """Where to play: the argument, set_audio_output(), or the default."""
+        chosen = (self._audio_output or self.default_audio_output if output is None
+                  else self._coerce_output(output))
+        return AudioOutput.LOCAL if self._is_webots() else chosen
 
     def _get_local_player(self) -> Optional[LocalAudioPlayer]:
-        """Get or create local audio player."""
-        if self._local_player is None and HAS_SOUNDDEVICE:
+        """This computer's player, or None (and a log entry) if it cannot play."""
+        if self._local_player is None:
             try:
                 self._local_player = LocalAudioPlayer(device=self._output_device)
-            except Exception as e:
-                logger.warning(f"Failed to create local audio player: {e}")
+            except (ImportError, ValueError) as exc:
+                logger.warning("This computer cannot play audio: %s", exc)
         return self._local_player
 
     def _get_local_recorder(self) -> Optional[LocalAudioRecorder]:
-        """Get or create local audio recorder."""
-        if self._local_recorder is None and HAS_SOUNDDEVICE:
+        """This computer's recorder, or None (and a log entry) if it cannot record."""
+        if self._local_recorder is None:
             try:
                 self._local_recorder = LocalAudioRecorder(device=self._input_device)
-            except Exception as e:
-                logger.warning(f"Failed to create local audio recorder: {e}")
+            except (ImportError, ValueError) as exc:
+                logger.warning("This computer cannot record audio: %s", exc)
         return self._local_recorder
 
     def _get_tts(self, voice: Optional[str] = None) -> PiperTTS:
-        """Get or create TTS engine."""
-        if self._tts is None or (voice and self._tts.voice != voice):
-            from .audio import DEFAULT_PIPER_VOICE
-            self._tts = PiperTTS(voice=voice or DEFAULT_PIPER_VOICE)
-        return self._tts
+        """The engine for a voice. Kept, because loading a voice takes seconds."""
+        name = voice or DEFAULT_PIPER_VOICE
+        if name not in self._tts:
+            self._tts[name] = PiperTTS(name)
+        return self._tts[name]
 
     def _play_on_local(
         self,
@@ -612,12 +757,23 @@ class RobotBackend(ABC):
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         block: bool = True,
     ) -> bool:
-        """Play audio on local speakers."""
+        """Play audio on this computer."""
         player = self._get_local_player()
-        if player is None:
-            logger.warning("Local audio playback not available (sounddevice not installed)")
+        if self._local_volume < 1:
+            data = np.round(data * self._local_volume).astype(np.int16)
+        if player is None or not player.play(data, sample_rate, block=False):
             return False
-        return player.play(data, sample_rate, block=block)
+        if block:
+            try:
+                self._wait_for(player.finished)
+            except BaseException:
+                player.stop()
+                raise
+        return True
+
+    def _wait_for(self, event: threading.Event) -> None:
+        """Wait until something has been said or played."""
+        wait(event)
 
     def _play_on_robot(
         self,
@@ -644,7 +800,7 @@ class RobotBackend(ABC):
 
     def play_audio(
         self,
-        data: Union[bytes, np.ndarray, List[int]],
+        data: AudioData,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         output: Optional[AudioOutput] = None,
         block: bool = True,
@@ -653,8 +809,9 @@ class RobotBackend(ABC):
         Play audio data.
 
         Args:
-            data: Audio data as bytes, numpy array (int16), or list of int16.
-            sample_rate: Sample rate in Hz (default: 16000).
+            data: The samples: an int16 array, floats from -1.0 to 1.0, a
+                list, or bytes (see :func:`pib3.backends.audio.to_int16`).
+            sample_rate: Their sample rate in Hz (default: 16000).
             output: Playback destination (LOCAL, ROBOT, LOCAL_AND_ROBOT).
                     If None, uses default for this backend.
             block: If True, wait for playback to complete.
@@ -662,48 +819,20 @@ class RobotBackend(ABC):
         Returns:
             True if playback succeeded (on at least one output).
 
-        Example:
+        Examples:
             >>> robot.play_audio(audio_data, output=AudioOutput.LOCAL)
             >>> robot.play_audio(audio_data, output=AudioOutput.ROBOT)
             >>> robot.play_audio(audio_data, output=AudioOutput.LOCAL_AND_ROBOT)
         """
-        # Convert to numpy int16
-        if isinstance(data, bytes):
-            audio = np.frombuffer(data, dtype=np.int16)
-        elif isinstance(data, list):
-            audio = np.array(data, dtype=np.int16)
-        elif isinstance(data, np.ndarray):
-            audio = data.astype(np.int16)
-        else:
-            raise ValueError(f"Unsupported audio data type: {type(data)}")
-
-        # Use default output if not specified
-        if output is None:
-            output = self._audio_output or self.default_audio_output
-
-        # For Webots: ROBOT and LOCAL_AND_ROBOT both resolve to LOCAL only
-        if self._is_webots():
-            if output in (AudioOutput.ROBOT, AudioOutput.LOCAL_AND_ROBOT):
-                output = AudioOutput.LOCAL
-
-        # Dispatch based on output
-        success = False
-
-        if output == AudioOutput.LOCAL:
-            success = self._play_on_local(audio, sample_rate, block=block)
-
-        elif output == AudioOutput.ROBOT:
-            success = self._play_on_robot(audio, sample_rate, block=block)
-
-        elif output == AudioOutput.LOCAL_AND_ROBOT:
-            # Play on both (best effort sync)
-            # Start robot playback first (non-blocking), then local
-            robot_success = self._play_on_robot(audio, sample_rate, block=False)
-            local_success = self._play_on_local(audio, sample_rate, block=block)
-
-            success = local_success or robot_success
-
-        return success
+        audio = to_int16(data)
+        destination = self._resolve_output(output)
+        if destination is AudioOutput.LOCAL:
+            return self._play_on_local(audio, sample_rate, block=block)
+        if destination is AudioOutput.ROBOT:
+            return self._play_on_robot(audio, sample_rate, block=block)
+        # Both: the robot first, because its audio still has to travel.
+        on_robot = self._play_on_robot(audio, sample_rate, block=False)
+        return self._play_on_local(audio, sample_rate, block=block) or on_robot
 
     def play_file(
         self,
@@ -712,34 +841,37 @@ class RobotBackend(ABC):
         block: bool = True,
     ) -> bool:
         """
-        Play audio from a file.
-
-        Supports WAV files. Audio is automatically converted to 16kHz mono.
+        Play a WAV file of this computer.
 
         Args:
-            filepath: Path to audio file.
+            filepath: Path to the WAV file (8 to 32 bit, any sample rate).
             output: Playback destination (LOCAL, ROBOT, LOCAL_AND_ROBOT).
                     If None, uses default for this backend.
             block: If True, wait for playback to complete.
 
         Returns:
-            True if playback succeeded.
+            True if playback succeeded. False, with the reason in the log, if
+            the file cannot be read or played.
 
-        Example:
+        Examples:
             >>> robot.play_file("sound.wav", output=AudioOutput.ROBOT)
         """
         try:
-            audio, file_sample_rate = load_audio_file(filepath)
-
-            # Resample to standard rate if needed
-            if file_sample_rate != DEFAULT_SAMPLE_RATE:
-                audio = resample_audio(audio, file_sample_rate, DEFAULT_SAMPLE_RATE)
-
-            return self.play_audio(audio, DEFAULT_SAMPLE_RATE, output=output, block=block)
-
-        except Exception as e:
-            logger.error(f"Failed to play audio file {filepath}: {e}")
+            audio, sample_rate = load_audio_file(filepath)
+        except (OSError, ValueError) as exc:
+            logger.error("Cannot play %s: %s", filepath, exc)
             return False
+        return self.play_audio(audio, sample_rate, output=output, block=block)
+
+    def stop_audio(self) -> None:
+        """
+        Silence: end what is playing, and drop speech and sounds that wait.
+
+        The emergency stop does not do this; it only concerns the motors.
+        """
+        self._speech.clear()
+        if self._local_player is not None:
+            self._local_player.stop()
 
     def speak(
         self,
@@ -749,133 +881,159 @@ class RobotBackend(ABC):
         block: bool = True,
     ) -> bool:
         """
-        Synthesize and play text-to-speech.
+        Say a text.
 
-        Uses Piper TTS with Thorsten German voice by default.
+        Uses Piper on this computer, with the German voice "Thorsten" by
+        default. Several calls speak one after the other.
 
         Args:
             text: Text to speak.
             output: Playback destination (LOCAL, ROBOT, LOCAL_AND_ROBOT).
                     If None, uses default for this backend.
             voice: Piper voice model name (default: de_DE-thorsten-high).
-            block: If True, wait for playback to complete.
+            block: If True, wait until the text has been spoken. If False,
+                return at once and speak in the background.
 
         Returns:
-            True if speech was played successfully.
+            True if speech was played successfully; with ``block=False``
+            always True (problems go to the log).
 
-        Example:
+        Examples:
             >>> robot.speak("Hallo, ich bin pib!")
             >>> robot.speak("Hello world", voice="en_US-lessac-medium")
         """
+        destination = self._resolve_output(output)
+        return self._speak_in_turn(
+            lambda: self._speak_with_piper(text, destination, voice), text, block)
+
+    def _speak_in_turn(self, job: Callable[[], bool], text: str, block: bool) -> bool:
+        """Run ``job`` after the speech that was asked for earlier."""
+        if not text.strip():
+            return True
+        result: List[bool] = []
+        done = self._speech.submit(lambda: result.append(job()))
+        if not block:
+            return True
+        try:
+            self._wait_for(done)
+        except KeyboardInterrupt:
+            self.stop_audio()
+            raise
+        return bool(result and result[0])
+
+    def _speak_with_piper(self, text: str, output: AudioOutput,
+                          voice: Optional[str] = None) -> bool:
+        """Speak with Piper on this computer and play it on ``output``."""
         try:
             tts = self._get_tts(voice)
-            audio = tts.synthesize(text, sample_rate=DEFAULT_SAMPLE_RATE)
-            return self.play_audio(audio, DEFAULT_SAMPLE_RATE, output=output, block=block)
+            rate = tts.sample_rate               # the voice's own, best quality
+            audio = tts.synthesize(text, sample_rate=rate)
+        except Exception as exc:
+            logger.error("Cannot speak: %s", exc)
+            return False
+        return self.play_audio(audio, rate, output=output)
 
-        except ImportError:
-            logger.error(
-                "TTS not available. Install with: pip install piper-tts"
-            )
-            return False
-        except Exception as e:
-            logger.error(f"TTS failed: {e}")
-            return False
+    def _finish_audio(self, timeout: float = 5.0) -> None:
+        """Before a disconnect: let what was started with ``block=False`` get out."""
+        deadline = time.monotonic() + timeout
+        done = self._speech.finish(timeout)
+        if done and self._local_player is not None:
+            done = wait(self._local_player.finished, deadline - time.monotonic())
+        if not done:
+            dropped = self._speech.clear()
+            logger.warning(
+                "The program ended while pib was still speaking or playing a sound%s. "
+                "Use block=True to wait for it.",
+                f"; {dropped} texts were not said" if dropped else "")
+
+    def _drop_audio(self) -> None:
+        """Forget what this program still wanted to say or play, and do not wait."""
+        self._speech.clear()
+        self._speech = BackgroundWorker("pib3 speech")     # leaves the current text behind
+        if self._local_player is not None:
+            self._local_player.stop()
 
     # --- Audio Device Selection Methods ---
 
     def get_audio_output_devices(self) -> List[AudioDevice]:
         """
-        List available audio output (speaker) devices.
+        List this computer's speakers.
 
         Returns:
             List of AudioDevice objects that support output.
 
-        Example:
+        Examples:
             >>> for device in robot.get_audio_output_devices():
             ...     print(device)
         """
-        return list_audio_output_devices()
+        return list_audio_devices(input=False, output=True)
 
     def get_audio_input_devices(self) -> List[AudioDevice]:
         """
-        List available audio input (microphone) devices.
+        List this computer's microphones.
 
         Returns:
             List of AudioDevice objects that support input.
 
-        Example:
+        Examples:
             >>> for device in robot.get_audio_input_devices():
             ...     print(device)
         """
-        return list_audio_input_devices()
+        return list_audio_devices(input=True, output=False)
 
-    def set_audio_output_device(self, device: Optional[Union[int, str, AudioDevice]]) -> None:
+    def set_audio_output_device(self, device: Optional[DeviceType]) -> None:
         """
-        Set the audio output device for local playback.
+        Set the speaker for local playback.
 
         Args:
             device: Device index (int), name substring (str), AudioDevice object,
                     or None to use system default.
 
-        Example:
+        Raises:
+            ValueError: if there is no such device, naming those that exist.
+            ImportError: if this computer cannot play audio.
+
+        Examples:
             >>> devices = robot.get_audio_output_devices()
             >>> robot.set_audio_output_device(devices[0])  # Use first device
             >>> robot.set_audio_output_device("Speakers")  # Search by name
             >>> robot.set_audio_output_device(0)           # Use by index
             >>> robot.set_audio_output_device(None)        # Use system default
         """
-        self._output_device = device
-        # Update existing player if it exists
+        self._output_device = None if device is None else find_audio_device(device, "output")
         if self._local_player is not None:
-            self._local_player.set_device(device)
+            self._local_player.set_device(self._output_device)
 
-    def set_audio_input_device(self, device: Optional[Union[int, str, AudioDevice]]) -> None:
+    def set_audio_input_device(self, device: Optional[DeviceType]) -> None:
         """
-        Set the audio input device for local recording.
+        Set the microphone for local recording.
 
         Args:
             device: Device index (int), name substring (str), AudioDevice object,
                     or None to use system default.
 
-        Example:
+        Raises:
+            ValueError: if there is no such device, naming those that exist.
+            ImportError: if this computer cannot record audio.
+
+        Examples:
             >>> devices = robot.get_audio_input_devices()
             >>> robot.set_audio_input_device(devices[0])  # Use first device
             >>> robot.set_audio_input_device("Microphone")  # Search by name
             >>> robot.set_audio_input_device(0)            # Use by index
             >>> robot.set_audio_input_device(None)         # Use system default
         """
-        self._input_device = device
-        # Update existing recorder if it exists
+        self._input_device = None if device is None else find_audio_device(device, "input")
         if self._local_recorder is not None:
-            self._local_recorder.set_device(device)
+            self._local_recorder.set_device(self._input_device)
 
     def get_current_audio_output_device(self) -> Optional[AudioDevice]:
-        """Get the currently selected audio output device (None = system default)."""
-        if self._output_device is None:
-            return get_default_audio_output_device()
-        if isinstance(self._output_device, AudioDevice):
-            return self._output_device
-        # Resolve by index or name
-        for d in list_audio_output_devices():
-            if isinstance(self._output_device, int) and d.index == self._output_device:
-                return d
-            if isinstance(self._output_device, str) and self._output_device.lower() in d.name.lower():
-                return d
-        return None
+        """The speaker for local playback: the chosen one or the system's default."""
+        return self._output_device or get_default_audio_output_device()
 
     def get_current_audio_input_device(self) -> Optional[AudioDevice]:
-        """Get the currently selected audio input device (None = system default)."""
-        if self._input_device is None:
-            return get_default_audio_input_device()
-        if isinstance(self._input_device, AudioDevice):
-            return self._input_device
-        # Resolve by index or name
-        for d in list_audio_input_devices():
-            if isinstance(self._input_device, int) and d.index == self._input_device:
-                return d
-            if isinstance(self._input_device, str) and self._input_device.lower() in d.name.lower():
-                return d
-        return None
+        """The microphone for local recording: the chosen one or the system's default."""
+        return self._input_device or get_default_audio_input_device()
 
     # --- Unified Audio Recording Methods ---
 
@@ -890,33 +1048,43 @@ class RobotBackend(ABC):
         """
         return AudioInput.LOCAL
 
-    def set_audio_input(self, input_source: AudioInput) -> None:
+    def set_audio_input(self, input_source: Union[AudioInput, str, None]) -> None:
         """
-        Set the default audio input source.
+        Set which microphone to record from when a call does not say.
 
         Args:
-            input_source: AudioInput.LOCAL or AudioInput.ROBOT.
+            input_source: AudioInput.LOCAL or AudioInput.ROBOT; None = the
+                backend's default.
 
-        Example:
-            >>> robot.set_audio_input(AudioInput.ROBOT)
-            >>> audio = robot.record_audio(duration=5.0)  # Records from robot mic
+        Examples:
+            >>> robot.set_audio_input(AudioInput.LOCAL)
+            >>> audio = robot.record_audio(duration=5.0)  # this computer's microphone
         """
-        self._audio_input = input_source
+        self._audio_input = None if input_source is None else self._coerce_input(input_source)
+
+    @staticmethod
+    def _coerce_input(input_source: Union[AudioInput, str]) -> AudioInput:
+        try:
+            return AudioInput(input_source)
+        except ValueError:
+            raise TypeError(
+                f"input_source must be AudioInput.LOCAL or AudioInput.ROBOT, "
+                f"got {input_source!r}."
+            ) from None
 
     def _record_from_local(
         self,
         duration: float,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
     ) -> Optional[np.ndarray]:
-        """Record audio from local microphone."""
+        """Record from this computer's microphone."""
         recorder = self._get_local_recorder()
         if recorder is None:
-            logger.warning("Local audio recording not available (sounddevice not installed)")
             return None
         try:
             return recorder.record(duration, sample_rate)
         except Exception as e:
-            logger.warning(f"Local audio recording failed: {e}")
+            logger.warning("Cannot record on this computer: %s", e)
             return None
 
     def _record_from_robot(
@@ -952,8 +1120,8 @@ class RobotBackend(ABC):
             Audio data as numpy array of int16 samples, or None if failed.
             The returned array is compatible with play_audio() and save_audio_file().
 
-        Example:
-            >>> # Record from local microphone
+        Examples:
+            >>> # Record from this computer's microphone
             >>> audio = robot.record_audio(duration=5.0, input_source=AudioInput.LOCAL)
             >>>
             >>> # Record from robot microphone
@@ -963,39 +1131,16 @@ class RobotBackend(ABC):
             >>> robot.play_audio(audio)
             >>>
             >>> # Save to file
-            >>> from pib3.backends.audio import save_audio_file
-            >>> save_audio_file("recording.wav", audio)
+            >>> pib3.save_audio_file("recording.wav", audio)
         """
-        # Use default input if not specified
-        if input_source is None:
-            input_source = self._audio_input or self.default_audio_input
-
-        # Check for common mistake: passing AudioOutput instead of AudioInput
-        if isinstance(input_source, AudioOutput):
-            raise TypeError(
-                f"record_audio() requires AudioInput, not AudioOutput. "
-                f"Use AudioInput.LOCAL or AudioInput.ROBOT instead of {input_source}."
-            )
-
-        # Validate input_source is a valid AudioInput
-        if not isinstance(input_source, AudioInput):
-            raise TypeError(
-                f"input_source must be AudioInput.LOCAL or AudioInput.ROBOT, "
-                f"got {type(input_source).__name__}: {input_source}"
-            )
-
-        # For Webots: ROBOT resolves to LOCAL
-        if self._is_webots() and input_source == AudioInput.ROBOT:
-            input_source = AudioInput.LOCAL
-
-        # Dispatch based on input source
-        if input_source == AudioInput.LOCAL:
-            return self._record_from_local(duration, sample_rate)
-        elif input_source == AudioInput.ROBOT:
+        duration = _check_number("duration", duration)
+        if duration <= 0:
+            raise ValueError(f"duration must be a positive number of seconds, got {duration}")
+        source = (self._audio_input or self.default_audio_input if input_source is None
+                  else self._coerce_input(input_source))
+        if source is AudioInput.ROBOT and not self._is_webots():
             return self._record_from_robot(duration, sample_rate)
-        else:
-            logger.error(f"Unknown audio input source: {input_source}")
-            return None
+        return self._record_from_local(duration, sample_rate)
 
     def record_to_file(
         self,
@@ -1017,7 +1162,7 @@ class RobotBackend(ABC):
         Returns:
             True if recording was saved successfully.
 
-        Example:
+        Examples:
             >>> robot.record_to_file("recording.wav", duration=5.0)
             >>> robot.record_to_file("robot_audio.wav", duration=10.0, input_source=AudioInput.ROBOT)
         """
@@ -1028,8 +1173,8 @@ class RobotBackend(ABC):
         try:
             save_audio_file(filepath, audio, sample_rate)
             return True
-        except Exception as e:
-            logger.error(f"Failed to save audio file {filepath}: {e}")
+        except OSError as e:
+            logger.error("Failed to save audio file %s: %s", filepath, e)
             return False
 
     # --- Get Methods ---
@@ -1057,7 +1202,7 @@ class RobotBackend(ABC):
         Returns:
             Current position in specified unit, or None if unavailable.
 
-        Example:
+        Examples:
             >>> from pib3 import Joint
             >>> angle = backend.get_joint(Joint.ELBOW_LEFT)  # Returns percentage
             >>> print(f"Elbow is at {angle:.1f}%")
@@ -1067,6 +1212,7 @@ class RobotBackend(ABC):
         """
         motor_str = self._resolve_joint_name(motor_name)
         unit = normalize_unit(unit)
+        self._ensure_connected("get_joint()")
         radians = self._get_joint_radians(motor_str, timeout=timeout)
         if radians is None:
             return None
@@ -1093,7 +1239,7 @@ class RobotBackend(ABC):
 
     def get_joints(
         self,
-        motor_names: Optional[List[MotorNameType]] = None,
+        motor_names: Optional[JointsType] = None,
         unit: UnitType = "percent",
         timeout: Optional[float] = None,
     ) -> Dict[str, float]:
@@ -1101,29 +1247,25 @@ class RobotBackend(ABC):
         Get current positions of multiple joints.
 
         Args:
-            motor_names: List of motor names (str or Joint enum). If None, returns all.
+            motor_names: Which joints: a list of Joint or motor names, a group
+                ("left_arm", "right_arm", "left_hand", "right_hand", "head"),
+                or None for all.
             unit: Unit for values ("percent", "deg", or "rad"). Default: "percent".
             timeout: Max wait time for joint data (seconds). Backend-specific.
 
         Returns:
             Dict mapping motor names (str) to positions in specified unit.
 
-        Example:
+        Examples:
             >>> from pib3 import Joint
             >>> saved_pose = backend.get_joints()  # All joints
-            >>> arm = backend.get_joints([Joint.ELBOW_LEFT, Joint.WRIST_LEFT], unit="rad")
+            >>> arm = backend.get_joints("left_arm", unit="deg")
+            >>> two = backend.get_joints([Joint.ELBOW_LEFT, Joint.WRIST_LEFT], unit="rad")
         """
         unit = normalize_unit(unit)
-        if isinstance(motor_names, (str, Joint)):
-            # get_joints(Joint.ELBOW_LEFT) would otherwise iterate the
-            # characters of the string.
-            motor_names = [motor_names]
-        if motor_names is not None:
-            motor_names_str = [self._resolve_joint_name(m) for m in motor_names]
-        else:
-            motor_names_str = None
-
-        radians_dict = self._get_joints_radians(motor_names_str, timeout=timeout)
+        names = None if motor_names is None else self._resolve_joint_names(motor_names)
+        self._ensure_connected("get_joints()")
+        radians_dict = self._get_joints_radians(names, timeout=timeout)
         out: Dict[str, float] = {}
         for name, rad in radians_dict.items():
             try:
@@ -1159,33 +1301,23 @@ class RobotBackend(ABC):
     @property
     def home_percent(self) -> Dict[str, float]:
         """
-        Home position (the rest pose of ``go_home``) as percentage per joint.
+        The rest pose of :meth:`go_home`, in percent per joint.
 
-        This is the real robot's servo zero. In Webots the arms differ from
-        the proto zero (see ``HOME_POSE_RAD``); every other joint homes to
-        0 rad. For symmetric joints (-90° to +90°) at 0 rad this is 50%; for
-        asymmetric joints (e.g. elbow: -45° to +90°) it varies.
-
-        Note:
-            0 radians is a *physical* convention, not a fixed percentage:
-            finger joints differ between backends (Webots fingers map 0 rad to
-            100% = open; the real robot maps 0 rad to 50%), so the same joint
-            can report a different home percentage per backend. See
-            ``go_home`` for the startup-state caveat.
-
-        Example:
-            >>> hp = backend.home_percent
-            >>> print(hp["shoulder_vertical_left"])  # ~50.0
-            >>> print(hp["elbow_left"])               # ~33.3
+        Examples:
+            >>> robot.home_percent["turn_head_motor"]
+            50.0
         """
         result = {}
-        for name in self.MOTOR_NAMES:
+        for name, radians in self._home_pose().items():
             try:
-                result[name] = self._radians_to_percent(
-                    name, self.HOME_POSE_RAD.get(name, 0.0))
+                result[name] = self._radians_to_percent(name, radians)
             except ValueError:
                 pass
         return result
+
+    def _home_pose(self) -> Dict[str, float]:
+        """The rest pose in radians, for every joint that go_home() moves."""
+        return {name: self.HOME_POSE_RAD.get(name, 0.0) for name in self.MOTOR_NAMES}
 
     def go_home(
         self,
@@ -1196,40 +1328,29 @@ class RobotBackend(ABC):
         """
         Move all joints to the rest pose: head straight, arms hanging.
 
-        On the real robot this is servo zero (0 rad for every joint). In
-        Webots the proto zero holds the arms raised in a V, so the simulator
-        homes the arm joints to the matching hanging pose instead
-        (``HOME_POSE_RAD``); the proto zero itself stays the reference for
-        ``set_joint``. Both backends therefore end ``go_home()`` in the same
-        pose, and a script tried in Webots does not swing the real arms
-        through a different start.
+        On the real robot this is the pose ``Startup/Resting`` from Cerebra,
+        the one pib also takes by itself when its motor current is switched
+        on. Change it there if your robot needs another one. In Webots it is
+        the matching pose of the simulated robot (``HOME_POSE_RAD``).
 
-        Note:
-            Startup state differs between backends. In Webots every motor is
-            already holding 0 rad at simulation start (read from the proto
-            file). The real robot powers on with its servos **un-driven** — the
-            arms and fingers hang loose and report arbitrary positions until a
-            command is sent. Calling ``go_home()`` is therefore the way to put
-            either backend into the same defined rest pose (on the real robot
-            in direct mode this also enables/holds the servos).
+        It is a good first and last movement of a program: whatever happened
+        before, every joint is at a known place afterwards.
 
         Warning:
-            Homing is the only motion that starts from a **fully unknown**
-            pose: on the real robot the arms hang loose, so every joint may
-            travel its whole range at once. ``RealRobotBackend`` therefore
-            homes *very* slowly by default (``DEFAULT_HOME_SPEED`` = 10 deg/s,
-            vs ~150 deg/s for normal motion), so the worst case — 90 deg to
-            zero — takes about 9 seconds. Keep people clear of the arm radius
-            before calling this, and only raise the speed deliberately.
+            The arms of a real pib hang loose until the first command, and
+            nobody knows where they are. Every joint may travel its whole
+            range at once. The real robot therefore homes *slowly*
+            (``DEFAULT_HOME_SPEED`` = 10 deg/s, other movements 150 deg/s).
+            Keep people clear of the arms, and only raise the speed
+            deliberately.
 
         Args:
             async_: If True, return immediately without waiting.
             timeout: Max wait time when async_=False (seconds). None
-                (default) derives it from the speed, so a full-range home at
-                ``DEFAULT_HOME_SPEED`` is covered.
+                (default) derives it from the speed.
             speed: Movement speed in degrees/second. ``None`` (default) uses
-                the backend's ``DEFAULT_HOME_SPEED``, falling back to the
-                backend's normal motion speed when that is ``None``.
+                the backend's ``DEFAULT_HOME_SPEED``, or
+                ``robot.default_speed`` where that is slower.
 
                 The homing speed applies to this call only; later moves use
                 ``robot.default_speed`` again.
@@ -1237,21 +1358,24 @@ class RobotBackend(ABC):
         Returns:
             True if all joints reached home (or command sent if async_).
 
-        Example:
+        Examples:
             >>> with backend as robot:
             ...     robot.go_home()             # rest pose, safe speed
             ...     robot.go_home(speed=90.0)   # deliberately faster
         """
-        home = {name: self.HOME_POSE_RAD.get(name, 0.0)
-                for name in self.MOTOR_NAMES}
-        effective_speed = speed if speed is not None else self.DEFAULT_HOME_SPEED
         return self.set_joints(
-            home,
+            self._home_pose(),
             unit="rad",
             async_=async_,
             timeout=timeout,
-            speed=effective_speed,
+            speed=self._not_above_default(self.DEFAULT_HOME_SPEED) if speed is None else speed,
         )
+
+    def _not_above_default(self, speed: Optional[float]) -> Optional[float]:
+        """A built-in speed, or ``robot.default_speed`` if that is slower."""
+        if speed is None or self._default_speed is None:
+            return speed
+        return min(speed, self._default_speed)
 
     # --- Emergency Stop ---
 
@@ -1285,7 +1409,7 @@ class RobotBackend(ABC):
         Args:
             reason: Shown in the log and on the STOP button.
 
-        Example:
+        Examples:
             >>> robot.stop()       # freeze now
             >>> robot.resume()     # continue on purpose
         """
@@ -1328,7 +1452,7 @@ class RobotBackend(ABC):
         This is a deliberate act, so it is a method call, never a key: a
         second press of the stop key must not start the robot again.
 
-        Example:
+        Examples:
             >>> robot.stop()
             >>> # ... check that nobody is in reach ...
             >>> robot.resume()
@@ -1394,7 +1518,7 @@ class RobotBackend(ABC):
         Returns:
             True if the keys are expected to work.
 
-        Example:
+        Examples:
             >>> robot.enable_estop_key()                 # Space, Esc, Numpad-0, Pause
             >>> robot.enable_estop_key(["space", "f12"])
         """
@@ -1635,7 +1759,7 @@ class RobotBackend(ABC):
             EmergencyStopError: if the emergency stop is active.
             ValueError: for an unknown joint or unit, or speed <= 0.
 
-        Example:
+        Examples:
             >>> from pib3 import Joint
             >>> backend.set_joint(Joint.ELBOW_LEFT, 50.0)  # waits for completion
             >>> backend.set_joint(Joint.ELBOW_LEFT, -30.0, unit="deg")
@@ -1687,7 +1811,7 @@ class RobotBackend(ABC):
         Raises:
             EmergencyStopError: if the emergency stop is active.
 
-        Example:
+        Examples:
             >>> from pib3 import Joint
             >>> backend.set_joints({
             ...     Joint.SHOULDER_VERTICAL_LEFT: 50.0,
@@ -1721,6 +1845,7 @@ class RobotBackend(ABC):
         targets, clamped = self._clamp_to_limits(radians, requested, unit)
 
         velocity_centideg = round(speed * 100) if speed is not None else None
+        self._ensure_connected("set_joints()")
         self._ensure_not_stopped("set_joints()")
         self._arm_safety()          # this program moves the robot from now on
         with self._command_lock:
@@ -1770,7 +1895,7 @@ class RobotBackend(ABC):
         Returns:
             True on success.
 
-        Example:
+        Examples:
             >>> from pib3 import HandPose
             >>> backend.set_joints_pose(HandPose.LEFT_CLOSED)
             >>> backend.set_joints_pose(HandPose.RIGHT_OPEN, speed=45.0)
@@ -1803,8 +1928,10 @@ class RobotBackend(ABC):
         Lightweight sibling to ``run_trajectory()`` — no IK, no interpolation,
         no file format. Each dict in ``sequence`` is dispatched via
         ``set_joints(..., async_=True)`` every ``1/rate_hz`` seconds, on a
-        fixed schedule (the time a command takes does not add up). Good for
-        scripted demos, keyframe animations, or quick motion tests.
+        fixed schedule (the time a command takes does not add up). In Webots
+        the seconds are simulated ones, with at most one waypoint per time
+        step. Good for scripted demos, keyframe animations, or quick motion
+        tests.
 
         Stops early (and returns False) on an emergency stop.
 
@@ -1821,7 +1948,7 @@ class RobotBackend(ABC):
         Returns:
             True if all waypoints were dispatched successfully.
 
-        Example:
+        Examples:
             >>> backend.set_joints_sequence([
             ...     {Joint.ELBOW_LEFT: 0.0},
             ...     {Joint.ELBOW_LEFT: 50.0},
@@ -1835,10 +1962,11 @@ class RobotBackend(ABC):
         total = len(seq)
         if total == 0:
             return True
+        self._ensure_connected("set_joints_sequence()")
         self._ensure_not_stopped("set_joints_sequence()")
 
         period = 1.0 / rate_hz
-        next_tick = time.monotonic()
+        next_tick = self._clock()
         for i, waypoint in enumerate(seq):
             if self._stopped:
                 logger.info("Sequence stopped at waypoint %d/%d", i, total)
@@ -1854,13 +1982,13 @@ class RobotBackend(ABC):
                 progress_callback(i + 1, total)
             if i < total - 1:
                 next_tick += period
-                delay = next_tick - time.monotonic()
+                delay = next_tick - self._clock()
                 if delay > 0:
-                    if self._stop_event.wait(delay):
+                    if not self.sleep(delay):
                         return False
                 else:
                     # Fell behind: carry on from now instead of bursting.
-                    next_tick = time.monotonic()
+                    next_tick = self._clock()
 
         return True
 
@@ -1962,8 +2090,9 @@ class RobotBackend(ABC):
             rate_hz: Playback rate in Hz.
             progress_callback: Optional callback(current_point, total_points).
             approach_speed: Speed (deg/s) for the move to the start pose.
-                None uses ``DEFAULT_APPROACH_SPEED`` (30 deg/s); 0 or a
-                negative value skips the approach.
+                None uses ``DEFAULT_APPROACH_SPEED`` (30 deg/s), or
+                ``robot.default_speed`` where that is slower; 0 or a negative
+                value skips the approach.
 
         Returns:
             True if completed successfully, False if a waypoint failed or the
@@ -1971,6 +2100,14 @@ class RobotBackend(ABC):
 
         Raises:
             EmergencyStopError: if the emergency stop is already active.
+
+        Examples:
+            >>> trajectory = pib3.generate_trajectory("drawing.png")
+            >>> robot.run_trajectory(trajectory)
+            >>>
+            >>> def show(current, total):
+            ...     print(f"{current} of {total}", end="\\r")
+            >>> robot.run_trajectory("drawing.json", rate_hz=30, progress_callback=show)
         """
         from ..trajectory import Trajectory
 
@@ -1984,6 +2121,7 @@ class RobotBackend(ABC):
                 f"run_trajectory expects a Trajectory or a path to a trajectory "
                 f"JSON file, got {type(trajectory).__name__}"
             )
+        self._ensure_connected("run_trajectory()")
         self._ensure_not_stopped("run_trajectory()")
 
         # Remap the trajectory's stored frame into this backend's own joint
@@ -2008,7 +2146,7 @@ class RobotBackend(ABC):
 
         self._arm_safety()
         if approach_speed is None:
-            approach_speed = self.DEFAULT_APPROACH_SPEED
+            approach_speed = self._not_above_default(self.DEFAULT_APPROACH_SPEED)
         if approach_speed and approach_speed > 0:
             self._approach_start(trajectory.joint_names, backend_radians[0], approach_speed)
             if self._stopped:

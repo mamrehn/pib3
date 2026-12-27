@@ -325,7 +325,7 @@ def image_to_sketch(
         FileNotFoundError: If image path doesn't exist.
         ValueError: If image format is unsupported.
 
-    Example:
+    Examples:
         >>> sketch = image_to_sketch("drawing.png")
         >>> print(f"Extracted {len(sketch)} strokes")
     """

@@ -30,12 +30,13 @@ import json
 import locale
 import logging
 import os
+import queue
 import signal
 import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -278,7 +279,9 @@ class SigintGuard:
     daemon, so the interpreter waits for the freeze before it exits.
     """
 
-    _lock = threading.Lock()
+    # Reentrant: Ctrl+C can arrive while the main thread itself holds it, and
+    # the handler runs on that thread.
+    _lock = threading.RLock()
     _previous = None
     _installed = False
     _callbacks: Dict[int, Callable[[], None]] = {}
@@ -432,7 +435,7 @@ class StopButton:
         cmd = [sys.executable, self._script, "--title", self._title,
                "--ausloeser", ",".join(self._triggers),
                "--wirkung", self._effect, "--sprache", self._lang]
-        kwargs = {}
+        kwargs: Dict[str, Any] = {}
         if sys.platform == "win32":
             # Keep Ctrl+C in the console for the user's program only.
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -545,6 +548,10 @@ SERVO_V2_DEVICE_ID = 2157
 SERVO_V2_CHANNELS = 10
 
 
+def estop_message(source: str) -> Dict[str, str]:
+    """A stop request for :data:`ESTOP_TOPIC`, naming who sends it."""
+    return {"data": json.dumps({"action": "stop", "source": source, "time": time.time()})}
+
 def parse_estop_message(message: dict) -> Optional[str]:
     """Return the source of a stop request, or None if it is not one."""
     raw = message.get("data") if isinstance(message, dict) else None
@@ -600,7 +607,14 @@ def freeze_robot_servos(host: str, port: int = 4223, relax: bool = False,
     """Freeze every servo of the robot at ``host``, from any computer.
 
     Talks to the robot's Tinkerforge daemon directly and needs neither ROS
-    nor the student's program.
+    nor the student's program. Every servo bricklet is frozen as soon as it
+    has answered.
+
+    Args:
+        host: The robot's address.
+        port: Port of its Tinkerforge daemon.
+        relax: Switch the servos off instead; the arms fall.
+        discovery_time: How long to look for servo bricklets (seconds).
 
     Returns:
         Number of channels stopped.
@@ -610,26 +624,30 @@ def freeze_robot_servos(host: str, port: int = 4223, relax: bool = False,
 
     ipcon = IPConnection()
     ipcon.connect(host, port)
-    uids: List[str] = []
+    answered: "queue.Queue[str]" = queue.Queue()
 
     def on_enumerate(uid, connected_uid, position, hw, fw, device_identifier, enumeration_type):
-        if device_identifier == SERVO_V2_DEVICE_ID and uid not in uids:
-            uids.append(uid)
+        if device_identifier == SERVO_V2_DEVICE_ID:
+            answered.put(uid)
 
     try:
         ipcon.register_callback(IPConnection.CALLBACK_ENUMERATE, on_enumerate)
         ipcon.enumerate()
-        time.sleep(discovery_time)
+        deadline = time.monotonic() + discovery_time
+        frozen: Set[str] = set()
         stopped = 0
-        for uid in list(uids):
-            servo = BrickletServoV2(uid, ipcon)
-            for channel in range(SERVO_V2_CHANNELS):
-                try:
-                    if freeze_servo(servo, channel, relax=relax):
-                        stopped += 1
-                except Exception as exc:
-                    logger.debug("Could not stop %s channel %d: %s", uid, channel, exc)
-        return stopped
+        while True:
+            try:
+                uid = answered.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                return stopped
+            if uid in frozen:
+                continue
+            frozen.add(uid)
+            try:
+                stopped += _freeze_bricklet(BrickletServoV2(uid, ipcon), relax)
+            except Exception as exc:
+                logger.warning("Servo bricklet %s could not be stopped: %s", uid, exc)
     finally:
         try:
             ipcon.disconnect()
@@ -637,29 +655,55 @@ def freeze_robot_servos(host: str, port: int = 4223, relax: bool = False,
             pass
 
 
+def _freeze_bricklet(servo, relax: bool) -> int:
+    """Freeze (or relax) every enabled channel of one bricklet; returns how many.
+
+    Afterwards the channels have their own speed and ramp again, because the
+    robot's programs rely on them.
+    """
+    if relax:
+        for channel in range(SERVO_V2_CHANNELS):
+            servo.set_enable(channel, False)
+        return SERVO_V2_CHANNELS
+    status = servo.get_status()
+    enabled = [channel for channel in range(SERVO_V2_CHANNELS) if status.enabled[channel]]
+    motion = {channel: servo.get_motion_configuration(channel) for channel in enabled}
+    for channel in enabled:
+        # Without this the bricklet brakes along its ramp, see freeze_servo().
+        servo.set_motion_configuration(
+            channel, motion[channel].velocity, motion[channel].acceleration, 0)
+    position = servo.get_status().current_position
+    for channel in enabled:
+        servo.set_position(channel, position[channel])
+    time.sleep(0.05)                    # until every ramp has seen its new target
+    for channel in enabled:
+        servo.set_motion_configuration(channel, *motion[channel])
+    return len(enabled)
+
+
 def broadcast_stop(host: str, port: int = 9090, source: str = "teacher",
                    timeout: float = 3.0) -> bool:
-    """Latch the stop in every pib3 program connected to the robot at ``host``."""
-    import roslibpy
+    """Latch the stop in every pib3 program connected to the robot at ``host``.
 
-    client = roslibpy.Ros(host=host, port=port)
+    Returns:
+        True once the message is out.
+
+    Raises:
+        ConnectionError: if the robot's rosbridge does not answer.
+    """
+    from .backends.rosbridge import RosConnection
+
+    ros = RosConnection(host, port)
+    ros.open(timeout)
     try:
-        client.run(timeout=timeout)
-        topic = roslibpy.Topic(client, ESTOP_TOPIC, ESTOP_TOPIC_TYPE)
-        topic.advertise()
-        payload = json.dumps({"action": "stop", "source": source, "time": time.time()})
         # A few repeats: a subscriber that connected a moment ago may not have
         # its subscription registered at rosbridge yet.
         for _ in range(3):
-            topic.publish(roslibpy.Message({"data": payload}))
+            ros.publish(ESTOP_TOPIC, ESTOP_TOPIC_TYPE, estop_message(source))
             time.sleep(0.15)
-        topic.unadvertise()
         return True
     finally:
-        try:
-            client.terminate()
-        except Exception:
-            pass
+        ros.close()
 
 
 def coerce_keys(keys: Union[None, bool, str, Sequence[str]]) -> Tuple[str, ...]:

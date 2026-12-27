@@ -3,6 +3,7 @@
 from .base import RobotBackend
 from .webots import WebotsBackend
 from .robot import RealRobotBackend, rle_decode, build_motor_mapping, PIB_SERVO_CHANNELS
+from .rosbridge import RosConnection, ServiceError, Subscription
 from .camera import (
     # Dataclasses
     BoundingBox,
@@ -79,6 +80,10 @@ __all__ = [
     # Low-latency motor control helpers
     "build_motor_mapping",
     "PIB_SERVO_CHANNELS",
+    # The robot's ROS side
+    "RosConnection",
+    "ServiceError",
+    "Subscription",
     # Camera/AI dataclasses
     "BoundingBox",
     "Detection",

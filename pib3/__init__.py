@@ -29,7 +29,11 @@ Quick Start:
 """
 
 from pathlib import Path
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Union
+
+if TYPE_CHECKING:
+    import numpy as np
+    import PIL.Image
 
 # Core types
 from .types import Joint, Sketch, Stroke, HandPose, LEFT_HAND_JOINTS, RIGHT_HAND_JOINTS, AIModel, ImuType, DEPRECATED_MODEL_ALIASES, LAPTOP_ONLY_MODELS
@@ -55,6 +59,9 @@ from .backends import (
     FingerAngles,
     PoseKeypoints,
     BoundingBox,
+    Keypoint,
+    Handedness,
+    CameraFrame,
     CameraFrameReceiver,
     AIDetectionReceiver,
     parse_detection_message,
@@ -70,9 +77,13 @@ from .backends import (
     # Audio utilities
     load_audio_file,
     save_audio_file,
+    AudioStreamReceiver,
     # Low-latency motor control helpers
     build_motor_mapping,
     PIB_SERVO_CHANNELS,
+    # The robot's ROS side
+    ServiceError,
+    Subscription,
 )
 
 # Convenience aliases
@@ -119,6 +130,9 @@ __all__ = [
     "FingerAngles",
     "PoseKeypoints",
     "BoundingBox",
+    "Keypoint",
+    "Handedness",
+    "CameraFrame",
     "CameraFrameReceiver",
     "AIDetectionReceiver",
     "parse_detection_message",
@@ -141,9 +155,13 @@ __all__ = [
     # Audio utilities
     "load_audio_file",
     "save_audio_file",
+    "AudioStreamReceiver",
     # Low-latency motor control helpers
     "build_motor_mapping",
     "PIB_SERVO_CHANNELS",
+    # The robot's ROS side
+    "ServiceError",
+    "Subscription",
 ]
 
 
@@ -151,7 +169,8 @@ def generate_trajectory(
     image: Union[str, Path, "np.ndarray", "PIL.Image.Image"],
     output_path: Optional[Union[str, Path]] = None,
     config: Optional[TrajectoryConfig] = None,
-    initial_q: Optional[Union["np.ndarray", dict, Trajectory]] = None,
+    initial_q: Optional[Union["np.ndarray", Dict[str, float], Trajectory]] = None,
+    progress_callback: Optional[Callable[[int, int, bool], None]] = None,
 ) -> Trajectory:
     """
     Convenience function: Convert image directly to robot trajectory.
@@ -172,14 +191,21 @@ def generate_trajectory(
 
             This enables sequential trajectory execution where each new
             trajectory starts from the robot's current position.
+        progress_callback: Called after each computed arm pose with
+            ``(done, total, reached)``: a larger picture takes a while.
 
     Returns:
         Trajectory object ready for execution.
 
-    Example:
+    Examples:
         >>> import pib3
         >>> trajectory = pib3.generate_trajectory("my_drawing.png")
         >>> trajectory.to_json("output.json")
+
+        >>> # Show the progress
+        >>> def show(done, total, reached):
+        ...     print(f"{done} of {total}", end="\\r")
+        >>> trajectory = pib3.generate_trajectory("my_drawing.png", progress_callback=show)
 
         >>> # With custom config
         >>> from pib3 import TrajectoryConfig, PaperConfig
@@ -201,7 +227,7 @@ def generate_trajectory(
 
     # Step 2: Sketch to trajectory
     trajectory = sketch_to_trajectory(
-        sketch, config, initial_q=initial_q
+        sketch, config, initial_q=initial_q, progress_callback=progress_callback
     )
 
     # Optional: Save to file

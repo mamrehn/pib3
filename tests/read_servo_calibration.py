@@ -17,13 +17,14 @@ The output can be used to update pib3/resources/joint_limits_robot.yaml.
 import argparse
 import math
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 from tinkerforge.ip_connection import IPConnection
 from tinkerforge.bricklet_servo_v2 import BrickletServoV2
 
 # Import channel mapping from pib3
 from pib3.backends.robot import PIB_SERVO_CHANNELS
+from pib3.config import default_host
 
 
 def read_bricklet_config(
@@ -180,8 +181,8 @@ def main():
     )
     parser.add_argument(
         "--host",
-        default="172.26.34.149",
-        help="Robot IP address (default: 172.26.34.149)",
+        default=default_host(),
+        help="Robot IP address (default: PIB3_HOST, here %(default)s)",
     )
     parser.add_argument(
         "--port",

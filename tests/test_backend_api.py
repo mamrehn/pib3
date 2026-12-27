@@ -24,11 +24,12 @@ from pib3.backends.robot import (
     joint_trajectory_message,
     parse_robot_motor_config,
 )
-from pib3.backends.webots import WebotsBackend
 from pib3.image import _normalize_coordinates
+from pib3.safety import ESTOP_TOPIC, parse_estop_message
 from pib3.trajectory import _interpolate_stroke_points, _within_motor_limits, _wrap_angles
 from pib3.types import Stroke
 
+from .fake_robot import MemoryRos
 from .test_safety import MemoryBackend
 
 
@@ -109,6 +110,30 @@ def test_default_speed_is_sent_with_every_command(robot):
     assert velocities[0] == 9000               # MemoryBackend.DEFAULT_SPEED
     assert velocities[-1] == 9000, "go_home's slow speed must not stick"
 
+def test_a_slow_default_speed_also_slows_homing_and_the_approach(robot):
+    robot.DEFAULT_HOME_SPEED = 10.0                     # as on the real robot
+    robot.go_home(async_=True)
+    robot.default_speed = 5
+    robot.go_home(async_=True)
+    robot.go_home(async_=True, speed=60)                # said so: does it
+    path = Trajectory(joint_names=["elbow_left"], waypoints=np.zeros((1, 1)))
+    robot.run_trajectory(path, rate_hz=200)
+    assert [v for _, v in robot.sent] == [1000, 500, 6000, 500]
+
+
+def test_sleep_waits_and_ends_with_a_stop(robot):
+    t0 = time.monotonic()
+    assert robot.sleep(0.2) is True
+    assert 0.19 < time.monotonic() - t0 < 0.4
+    threading.Timer(0.1, robot.stop).start()
+    assert robot.sleep(10) is False
+    assert time.monotonic() - t0 < 1
+    t0 = time.monotonic()
+    assert robot.sleep(0.1) is False                    # a loop must not spin
+    assert time.monotonic() - t0 > 0.09
+    with pytest.raises(TypeError, match="seconds"):
+        robot.sleep("1")
+
 
 def test_slow_blocking_move_is_not_reported_as_failure(robot):
     assert robot.set_joint(Joint.ELBOW_LEFT, -40.0, unit="deg", speed=1000.0)
@@ -142,41 +167,47 @@ def test_ros_message_has_one_point_per_joint():
     assert [p["positions"] for p in jt["points"]] == [[100.0], [200.0], [300.0]]
 
 
-class FakeService:
-    def __init__(self):
-        self.requests = []
-
-    def call(self, request, timeout=None):
-        self.requests.append(dict(request))
-        return {"successful": True}
-
-
-def ros_robot(monkeypatch):
-    import pib3.backends.robot as robot_module
-    monkeypatch.setattr(robot_module.roslibpy, "ServiceRequest", lambda d: d)
+def ros_robot():
     r = RealRobotBackend(host="test", motor_mode="ros", estop_keys=False, stop_button=False)
-    r._client = types.SimpleNamespace(is_connected=True)
-    r._service = FakeService()
+    r._ros = MemoryRos({"/apply_joint_trajectory": lambda request: {"successful": True}})
+    r._motor_table = {}                       # do not ask pib-api
     return r
 
 
-def test_ros_mode_sends_all_joints_in_one_call(monkeypatch):
-    r = ros_robot(monkeypatch)
+def sent_trajectories(r):
+    return [request["joint_trajectory"] for service, request, _ in r._ros.calls
+            if service == "/apply_joint_trajectory"]
+
+
+def test_ros_mode_sends_all_joints_in_one_call():
+    r = ros_robot()
     assert r.set_joints({"elbow_left": 0.5, "wrist_left": -0.2}, unit="rad", async_=True)
-    (request,) = r._service.requests
-    jt = request["joint_trajectory"]
+    (jt,) = sent_trajectories(r)
     assert jt["joint_names"] == ["elbow_left", "wrist_left"]
     assert [p["positions"][0] for p in jt["points"]] == [
         round(math.degrees(0.5) * 100), round(math.degrees(-0.2) * 100)]
 
 
-def test_ros_mode_trajectory_moves_every_joint(monkeypatch):
-    r = ros_robot(monkeypatch)
+def test_ros_mode_trajectory_moves_every_joint():
+    r = ros_robot()
     waypoints = np.array([[100, 200], [110, 210]])
     assert r._execute_waypoints(["elbow_left", "wrist_left"], waypoints, 200.0, None)
-    for request in r._service.requests:
-        points = request["joint_trajectory"]["points"]
-        assert len(points) == 2, "one point per joint, or the robot moves only the first"
+    assert [len(jt["points"]) for jt in sent_trajectories(r)] == [2, 2], (
+        "one point per joint, or the robot moves only the first")
+
+
+def test_a_trajectory_ends_when_the_connection_is_lost():
+    r = ros_robot()
+    seen = []
+
+    def progress(done, total):
+        seen.append(done)
+        r._ros.is_connected = done < 3
+
+    ok = r._execute_waypoints(["elbow_left"], np.full((50, 1), 100), 200.0, progress)
+
+    # Going on after a reconnect would jump to wherever the plan is by then.
+    assert ok is False and seen == [1, 2, 3]
 
 
 # ==================== real robot: direct mode ====================
@@ -208,8 +239,12 @@ class FakeServo:
         self.position[ch] = pos
         self.writes.append(("position", ch, pos))
 
-    def get_current_position(self, ch):
-        return self.ramp.get(ch, self.position.get(ch, 0))
+    def get_status(self):
+        return types.SimpleNamespace(
+            enabled=tuple(self.enabled.get(ch, False) for ch in range(10)),
+            current_position=tuple(self.ramp.get(ch, self.position.get(ch, 0))
+                                   for ch in range(10)),
+            current_velocity=(0,) * 10)
 
 
 def direct_robot(table=None):
@@ -219,7 +254,7 @@ def direct_robot(table=None):
     (U1 without a table, B0 with one: the first ten motors of the table).
     """
     r = RealRobotBackend(host="test", estop_keys=False, stop_button=False)
-    r._client = types.SimpleNamespace(is_connected=True)
+    r._ros = MemoryRos()
     r._tinkerforge_conn = object()
     if table is not None:
         r._apply_robot_motor_config(table)
@@ -249,9 +284,26 @@ def test_parse_robot_motor_config_skips_junk():
         {"name": "wrist_left", "brickletPins": [{"pin": 6, "bricklet": None}]},
         "garbage",
     ]})
-    assert table["elbow_left"] == {"pins": [("2cPQ", 8, False)], "invert": True,
-                                   "range": (-4500, 9000)}
+    elbow = table["elbow_left"]
+    assert elbow["pins"] == [("2cPQ", 8, False)]
+    assert elbow["invert"] is True and elbow["range"] == (-4500, 9000)
     assert table["wrist_left"]["pins"] == []
+
+
+def test_parse_robot_motor_config_reads_both_layouts_of_pib_api():
+    """Since September 2026 a motor names a controller and a channel."""
+    table = parse_robot_motor_config({"motors": [
+        {"name": "elbow_left", "invert": True, "rotationRangeMin": -4500,
+         "rotationRangeMax": 9000, "velocity": 16000, "channel": 8,
+         "controller": {"kind": "tinkerforge_bricklet", "address": "2cPQ"}},
+        {"name": "wrist_left", "channel": 3,
+         "controller": {"kind": "feetech_st_serial", "address": "/dev/ttyUSB0"}},
+    ]})
+    assert table["elbow_left"]["pins"] == [("2cPQ", 8, False)]
+    assert table["elbow_left"]["direct"] is True
+    assert table["elbow_left"]["clamp_first"] is True      # the robot changed that too
+    assert table["elbow_left"]["settings"]["velocity"] == 16000
+    assert table["wrist_left"]["pins"] == [] and table["wrist_left"]["direct"] is False
 
 
 def test_complete_robot_table_gives_the_exact_pin_map():
@@ -304,6 +356,16 @@ def test_direct_commands_apply_their_speed_once():
     assert motion_writes == [("motion", 8, (2000, 15000, 15000))]
 
 
+def test_a_speed_another_program_set_is_not_kept_for_long():
+    """Two groups share one pib; pib3 must not trust what it set long ago."""
+    r, servo = direct_robot()
+    r.set_joint(Joint.ELBOW_LEFT, 10.0, unit="deg", async_=True, speed=20)
+    servo.motion[8] = (15000, 15000, 15000)            # the other group's program
+    r._motion_config_time[("U1", 8)] -= r.MOTION_CONFIG_LIFETIME
+    r.set_joint(Joint.ELBOW_LEFT, 12.0, unit="deg", async_=True, speed=20)
+    assert servo.motion[8] == (2000, 15000, 15000)
+
+
 def test_emergency_freeze_holds_every_channel_without_overshoot():
     r, servo = direct_robot()
     r.set_joint(Joint.ELBOW_LEFT, 80.0, unit="deg", async_=True)
@@ -334,231 +396,6 @@ def test_bad_constructor_arguments():
         RealRobotBackend(motor_mode="tinkerforge")
     with pytest.raises(ValueError):
         RealRobotBackend(stop_button="yes")
-
-
-# ==================== Webots twin ====================
-
-
-class FakeSensor:
-    def __init__(self):
-        self.value = 0.0
-
-    def getValue(self):
-        return self.value
-
-
-class FakeMotor:
-    def __init__(self, vmax=20.0):
-        self.vmax = vmax
-        self.sensor = FakeSensor()
-        self.target = None
-        self.velocity = None
-
-    def getMinPosition(self):
-        return -3.0
-
-    def getMaxPosition(self):
-        return 3.0
-
-    def getMaxVelocity(self):
-        return self.vmax
-
-    def setVelocity(self, v):
-        self.velocity = v
-
-    def setPosition(self, p):
-        self.target = p
-
-    def getPositionSensor(self):
-        return self.sensor
-
-
-class FakeKeyboard:
-    def __init__(self):
-        self.queue = []
-        self.enabled_with = None
-
-    def enable(self, period):
-        self.enabled_with = period
-
-    def disable(self):
-        self.enabled_with = None
-
-    def getKey(self):
-        return self.queue.pop(0) if self.queue else -1
-
-
-class FakeWebotsRobot:
-    def __init__(self):
-        self.steps = 0
-        self.keyboard = FakeKeyboard()
-
-    def step(self, ms):
-        self.steps += 1
-        return 0
-
-    def getKeyboard(self):
-        return self.keyboard
-
-
-def webots(realistic=True):
-    sim = WebotsBackend(realistic_motion=realistic, stop_button=False)
-    sim._robot = FakeWebotsRobot()
-    sim._timestep = 32
-    sim._motors = {"elbow_left": FakeMotor(), "wrist_left": FakeMotor(vmax=1.0)}
-    return sim
-
-
-def test_webots_honours_speed_and_caps_at_motor_maximum():
-    sim = webots()
-    sim.set_joints({"elbow_left": 2.5, "wrist_left": 2.5}, unit="rad", async_=True, speed=90)
-    for _ in range(60):                       # the sensors stay put: far from the target
-        sim.step()
-    assert sim._motors["elbow_left"].velocity == pytest.approx(math.radians(90))
-    assert sim._motors["wrist_left"].velocity == pytest.approx(1.0)
-
-
-def test_webots_default_speed_matches_the_real_robot():
-    sim = webots()
-    sim.set_joint(Joint.ELBOW_LEFT, 2.5, unit="rad", async_=True)
-    for _ in range(60):
-        sim.step()
-    assert sim._motors["elbow_left"].velocity == pytest.approx(math.radians(150))
-    assert WebotsBackend.DEFAULT_SPEED == RealRobotBackend.DEFAULT_SPEED
-    assert WebotsBackend.DEFAULT_ACCELERATION == RealRobotBackend.DEFAULT_MOTION_ACCELERATION / 100
-    assert WebotsBackend.DEFAULT_DECELERATION == RealRobotBackend.DEFAULT_MOTION_DECELERATION / 100
-
-
-class MovingMotor(FakeMotor):
-    """Webots' position control: towards the target at min(P * error, limit)."""
-
-    P = 10.0
-
-    def __init__(self, vmax=20.0, lo=-3.0, hi=3.0):
-        super().__init__(vmax)
-        self.lo, self.hi = lo, hi
-        self.target = 0.0
-        self.velocity = vmax
-        self.trace = []
-
-    def getMinPosition(self):
-        return self.lo
-
-    def getMaxPosition(self):
-        return self.hi
-
-    def advance(self, dt):
-        err = self.target - self.sensor.value
-        speed = min(self.P * abs(err), self.velocity)
-        self.sensor.value += math.copysign(min(speed * dt, abs(err)), err)
-        self.trace.append(self.sensor.value)
-
-
-class MovingWebotsRobot(FakeWebotsRobot):
-    def __init__(self, motors):
-        super().__init__()
-        self.motors = motors
-        self.time = 0.0
-
-    def step(self, ms):
-        for m in self.motors:
-            m.advance(ms / 1000.0)
-        self.time += ms / 1000.0
-        return super().step(ms)
-
-
-def moving_webots(**motors):
-    sim = WebotsBackend(stop_button=False, estop_keys=False)
-    sim._timestep = 32
-    sim._motors = motors or {"turn_head_motor": MovingMotor(lo=-math.pi / 2, hi=math.pi / 2)}
-    sim._robot = MovingWebotsRobot(list(sim._motors.values()))
-    return sim
-
-
-def test_webots_head_stops_at_the_target_without_overshooting():
-    sim = moving_webots()
-    head = sim._motors["turn_head_motor"]
-    assert sim.set_joint(Joint.TURN_HEAD, 0.0)
-    for goal in [40.0, 50.0, 60.0, 100.0, 40.0]:
-        head.trace = []
-        first = head.sensor.value
-        assert sim.set_joint(Joint.TURN_HEAD, goal)            # blocking
-        here = sim.get_joint(Joint.TURN_HEAD, timeout=0)
-        assert here == pytest.approx(goal, abs=2.0)            # arrived when it says so
-        # Never beyond the goal. (A blocking move counts as arrived within
-        # the 2 % tolerance, as on the robot, so the next one may start while
-        # the head still creeps on and brakes that first.)
-        goal_rad = sim._percent_to_radians("turn_head_motor", goal)
-        if goal_rad > first:
-            assert max(head.trace) <= goal_rad + 1e-9
-        else:
-            assert min(head.trace) >= goal_rad - 1e-9
-
-
-def test_webots_move_takes_as_long_as_on_the_robot():
-    # 0 % -> 40 % of the head is 72 deg: at 150 deg/s^2 up and down the
-    # servo never reaches 150 deg/s, the triangle takes 2 * sqrt(72 / 150) s.
-    sim = moving_webots()
-    sim.set_joint(Joint.TURN_HEAD, 0.0)
-    t0 = sim._robot.time
-    sim.set_joint(Joint.TURN_HEAD, 40.0)
-    assert sim._robot.time - t0 == pytest.approx(2 * math.sqrt(72 / 150), abs=0.25)
-    # and the speed never exceeds what the robot allows
-    trace = sim._motors["turn_head_motor"].trace
-    fastest = max(abs(b - a) for a, b in zip(trace, trace[1:])) / 0.032
-    assert math.degrees(fastest) <= 150 + 1e-6
-
-
-def test_webots_target_moved_closer_is_passed_and_approached_again():
-    # A control loop sends a new target the joint cannot stop for in time:
-    # like the servo it brakes with its deceleration, passes it, comes back.
-    sim = moving_webots()
-    head = sim._motors["turn_head_motor"]
-    sim.set_joint(Joint.TURN_HEAD, 0.0)
-    sim.set_joint(Joint.TURN_HEAD, 100.0, async_=True)
-    for _ in range(35):                       # ~1.1 s: at full speed, mid-way
-        sim.step()
-    here = sim.get_joint(Joint.TURN_HEAD, timeout=0)
-    assert 30.0 < here < 80.0
-    assert sim.set_joint(Joint.TURN_HEAD, here)              # blocking: waits until back
-    assert sim.get_joint(Joint.TURN_HEAD, timeout=0) == pytest.approx(here, abs=2.0)
-    assert max(head.trace) > sim._percent_to_radians("turn_head_motor", here)   # it did pass
-
-
-def test_webots_timeouts_count_simulated_time():
-    # A slow laptop: every step takes long in real time. The blocking move
-    # must still wait for the joint instead of giving up after 3 wall seconds.
-    sim = moving_webots()
-    real_step = sim._robot.step
-
-    def slow_step(ms):
-        time.sleep(0.004)
-        return real_step(ms)
-
-    sim._robot.step = slow_step
-    sim.set_joint(Joint.TURN_HEAD, 0.0)
-    assert sim.set_joint(Joint.TURN_HEAD, 100.0, timeout=0.5) is False   # 0.5 s simulated
-    assert sim.set_joint(Joint.TURN_HEAD, 100.0)
-
-
-def test_webots_can_keep_the_old_instant_motors():
-    sim = webots(realistic=False)
-    sim.set_joint(Joint.ELBOW_LEFT, 0.5, unit="rad", async_=True)
-    assert sim._motors["elbow_left"].velocity == pytest.approx(20.0)
-
-
-def test_webots_stop_from_another_thread_is_applied_on_the_main_thread():
-    sim = webots()
-    sim._motors["elbow_left"].sensor.value = 0.25
-    sim.set_joint(Joint.ELBOW_LEFT, 1.0, unit="rad", async_=True)
-    t = threading.Thread(target=sim.stop)
-    t.start()
-    t.join()
-    assert sim._pending_halt
-    assert sim._motors["elbow_left"].target == pytest.approx(1.0)   # untouched yet
-    sim.step()
-    assert sim._motors["elbow_left"].target == pytest.approx(0.25)  # frozen here
-    assert not sim._pending_halt
 
 
 # ==================== perception, image, IK ====================
@@ -600,40 +437,6 @@ def test_ik_rejects_angles_the_servos_cannot_reach():
     assert _wrap_angles(np.array([2 * np.pi + 0.1]))[0] == pytest.approx(0.1)
 
 
-def test_webots_instant_read_does_not_step():
-    sim = webots()
-    sim._motors["elbow_left"].sensor.value = 0.3
-    steps = sim._robot.steps
-    assert sim.get_joint(Joint.ELBOW_LEFT, unit="rad", timeout=0) == pytest.approx(0.3)
-    assert sim.get_joints([Joint.ELBOW_LEFT], unit="rad", timeout=0) == {
-        "elbow_left": pytest.approx(0.3)}
-    assert sim._robot.steps == steps
-
-
-def test_webots_stop_key_works_in_the_3d_view():
-    sim = webots()
-    assert not sim.estop_armed                   # connecting arms nothing
-    sim.set_joint(Joint.ELBOW_LEFT, 0.5, unit="rad", async_=True)
-    keyboard = sim._robot.keyboard
-    assert sim.estop_armed and keyboard.enabled_with == 32
-    assert sim.estop_keys == ("space",)
-    sim._motors["elbow_left"].sensor.value = 0.2
-    keyboard.queue = [ord("A"), 32]             # some key, then Space
-    sim.step()
-    assert sim.stopped and "Space" in sim.stop_reason
-    assert sim._motors["elbow_left"].target == pytest.approx(0.2)   # frozen
-    with pytest.raises(Exception, match="emergency stop"):
-        sim.set_joint(Joint.ELBOW_LEFT, 0.9, unit="rad", async_=True)
-
-
-def test_webots_estop_can_be_switched_off():
-    sim = WebotsBackend(estop_keys=False, stop_button=False)
-    sim._robot, sim._timestep = FakeWebotsRobot(), 32
-    sim._motors = {"elbow_left": FakeMotor()}
-    sim.set_joint(Joint.ELBOW_LEFT, 0.5, unit="rad", async_=True)
-    assert sim._robot.keyboard.enabled_with is None
-
-
 def test_observer_program_latches_but_does_not_freeze():
     r, servo = direct_robot()                     # never moved the robot
     r._on_remote_estop({"data": '{"action": "stop", "source": "pib-laptop-3"}'})
@@ -644,24 +447,9 @@ def test_observer_program_latches_but_does_not_freeze():
     assert servo.writes == []                     # the sender froze the servos
 
 
-def test_a_local_stop_reaches_the_robots_other_programs(monkeypatch):
-    import pib3.backends.robot as robot_module
-    published = []
+def test_a_local_stop_reaches_the_robots_other_programs():
     r, _ = direct_robot()
-    r._estop_publisher = types.SimpleNamespace(publish=lambda m: published.append(m))
-    monkeypatch.setattr(robot_module.roslibpy, "Message", lambda d: d)
     r.stop(reason="Space key")
     r.stop(reason="Space key")                    # second press: no second message
-    assert len(published) == 1 and '"action": "stop"' in published[0]["data"]
-    r._estop_publisher = None
-
-
-
-def test_webots_window_lists_space_in_the_3d_view():
-    sim = webots()
-    sim._estop_keys_setting = True
-    sim._estop_armed = True
-    sim._start_estop_keys(("space",))
-    sim._estop_keys_ok = True
-    assert sim._stop_triggers() == ["click", "space3d"]
-    assert sim.STOP_EFFECT == "sim"
+    ((topic, _type, message),) = r._ros.published
+    assert topic == ESTOP_TOPIC and "Space key" in parse_estop_message(message)

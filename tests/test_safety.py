@@ -482,6 +482,22 @@ def test_estop_cli_reports_an_unreachable_robot(monkeypatch, capsys):
     assert "FAILED" in capsys.readouterr().out
 
 
+def test_estop_tool_never_guesses_a_robot(monkeypatch, capsys):
+    from pib3.tools import estop
+
+    stopped = []
+    monkeypatch.setattr(estop, "stop_robots",
+                        lambda hosts, relax=False: stopped.append(hosts) or True)
+    monkeypatch.delenv("PIB3_HOST", raising=False)
+    with pytest.raises(SystemExit):
+        estop.main([])
+    assert "which robot?" in capsys.readouterr().err and not stopped
+
+    monkeypatch.setenv("PIB3_HOST", "pib-04")
+    assert estop.main([]) == 0
+    assert stopped == [["pib-04"]]
+
+
 def test_stop_button_names_the_old_tk_build(tmp_path):
     script = tmp_path / "crash.py"
     script.write_text(

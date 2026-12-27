@@ -287,7 +287,7 @@ class Trajectory:
             actually be commanded after the playback remap), not the canonical
             trajectory frame.
 
-        Example:
+        Examples:
             >>> traj = pib3.generate_trajectory("drawing.png")
             >>> with pib3.Robot(host="...") as robot:
             ...     violations = traj.validate(robot)
@@ -608,7 +608,7 @@ def verify_ik(
         in degrees (= motor commands), or None on failure. ``position_error_mm``
         is the FK round-trip error (how far the solved pose lands from target).
 
-    Example:
+    Examples:
         >>> from pib3.trajectory import verify_ik
         >>> q_deg, err_mm, ok = verify_ik("left", [150, 0, 350])
         >>> print(ok, round(err_mm, 3), q_deg)
@@ -835,7 +835,7 @@ def sketch_to_trajectory(
         ImportError: If roboticstoolbox is not installed.
         RuntimeError: If no IK solutions are found.
 
-    Example:
+    Examples:
         >>> from pib3 import image_to_sketch, sketch_to_trajectory
         >>> sketch = image_to_sketch("drawing.png")
         >>> trajectory = sketch_to_trajectory(sketch)

@@ -49,6 +49,7 @@ Usage:
     >>> print(f"FPS: {receiver.fps:.1f}, Latency: {receiver.avg_latency_ms:.1f}ms")
 """
 
+import difflib
 import logging
 import math
 import threading
@@ -56,19 +57,23 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from collections import deque
-from typing import Callable, Deque, Dict, List, Optional, Tuple, Union, TYPE_CHECKING
+from pathlib import Path
+from typing import (
+    Any, Deque, Dict, Iterator, List, Optional, Sequence, Tuple, Union, TYPE_CHECKING,
+)
 
 import numpy as np
 
 from .detection_messages import (
     COCO_KEYPOINT_NAMES,
     HAND_KEYPOINT_NAMES,
-    detection_topic,
 )
-from ..types import LAPTOP_ONLY_MODELS
+from .hints import hint
+from ..types import LAPTOP_ONLY_MODELS, Joint
 
 if TYPE_CHECKING:
     from .robot import RealRobotBackend
+    from .rosbridge import Subscription
     from ..types import AIModel
 
 logger = logging.getLogger(__name__)
@@ -91,6 +96,10 @@ COCO_LABELS = [
     "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier",
     "toothbrush"
 ]
+
+#: A stream (images, AI results) that sends nothing for this long (s) has
+#: stopped; what arrived last no longer shows what is in front of the camera.
+STREAM_STALE_SECONDS = 2.0
 
 # Hand landmark indices (MediaPipe convention)
 HAND_WRIST = 0
@@ -139,10 +148,13 @@ POSE_RIGHT_ANKLE = 16
 
 
 class Handedness(str, Enum):
-    """Hand classification."""
+    """Which hand of the person it is, in an image that is not mirrored."""
     LEFT = "left"
     RIGHT = "right"
     UNKNOWN = "unknown"
+
+    def __str__(self) -> str:
+        return self.value
 
 
 # ==================== DATACLASSES ====================
@@ -295,6 +307,40 @@ class Keypoint:
         """Convert to pixel coordinates."""
         return (int(self.x * img_width), int(self.y * img_height))
 
+def _find_keypoint(
+    keypoints: Sequence[Keypoint], names: Sequence[str], which: Union[int, str]
+) -> Optional[Keypoint]:
+    """The keypoint called ``which``, or the one with that number in ``names``.
+
+    None if the model did not report it.
+
+    Raises:
+        ValueError: for a name that is not in ``names``.
+    """
+    if isinstance(which, str):
+        if which not in names:
+            similar = difflib.get_close_matches(which, names, 1)
+            raise ValueError(
+                f"There is no keypoint {which!r}. "
+                + (f"Did you mean {similar[0]!r}?" if similar else f"The names are {', '.join(names)}."))
+        which = names.index(which)
+    elif not 0 <= which < len(names):
+        return None
+    if any(kp.name in names for kp in keypoints):
+        # A model may leave points out, so the position says nothing.
+        return next((kp for kp in keypoints if kp.name == names[which]), None)
+    return keypoints[which] if which < len(keypoints) else None
+
+
+class _CocoKeypoint:
+    """``pose.left_wrist``: the keypoint that has the attribute's name."""
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        self._name = name
+
+    def __get__(self, pose: Any, owner: Any = None) -> Optional[Keypoint]:
+        return self if pose is None else pose.get_keypoint(self._name)   # type: ignore[return-value]
+
 
 @dataclass
 class FingerAngles:
@@ -349,6 +395,32 @@ class FingerAngles:
             "pinky": angle_to_pct(self.pinky),
         }
 
+    def to_joints(self, side: "Union[Handedness, str]") -> Dict[Joint, float]:
+        """
+        The same hand shape for one of pib's hands, for ``robot.set_joints()``.
+
+        Args:
+            side: Which hand of pib to move, ``"left"`` or ``"right"``. For a
+                mirror image, use pib's left hand for a person's right one.
+
+        Returns:
+            The six joints of that hand in percent (0 closed, 100 open).
+
+        Examples:
+            >>> for hand in robot.ai.get_hand_landmarks(latest_only=True):
+            ...     robot.set_joints(hand.finger_angles.to_joints("left"), async_=True)
+        """
+        side = str(getattr(side, "value", side)).lower()
+        if side not in ("left", "right"):
+            raise ValueError(f'side must be "left" or "right", got {side!r}')
+        values = self.to_servo_values()
+        return {
+            Joint(f"thumb_{side}_opposition"): values["thumb_opposition"],
+            Joint(f"thumb_{side}_stretch"): values["thumb_stretch"],
+            **{Joint(f"{finger}_{side}_stretch"): values[finger]
+               for finger in ("index", "middle", "ring", "pinky")},
+        }
+
 
 @dataclass
 class HandLandmarks:
@@ -358,7 +430,8 @@ class HandLandmarks:
     Attributes:
         landmarks: Array of shape (21, 2) with normalized [0,1] coordinates
         keypoints: List of 21 Keypoint objects with confidence
-        handedness: Left or right hand classification
+        handedness: The person's left or right hand; ``hand.handedness ==
+            "left"`` works, too
         confidence: Overall detection confidence
         wrist_position: (x, y) position of wrist in normalized coords
         finger_angles: Calculated finger bend angles
@@ -384,6 +457,27 @@ class HandLandmarks:
         if len(self.landmarks) > 0:
             return (float(self.landmarks[0][0]), float(self.landmarks[0][1]))
         return (0.0, 0.0)
+
+    def get_keypoint(self, which: Union[int, str]) -> Optional[Keypoint]:
+        """One point of the hand by its name or MediaPipe number (0-20).
+
+        The names: ``"wrist"``, ``"thumb_cmc"``, ``"thumb_mcp"``,
+        ``"thumb_ip"``, ``"thumb_tip"``, and ``"index_finger_"``,
+        ``"middle_finger_"``, ``"ring_finger_"``, ``"pinky_"`` with ``mcp``
+        (knuckle), ``pip``, ``dip`` and ``tip``.
+
+        Returns:
+            The point, or None if the model did not report it.
+
+        Raises:
+            ValueError: for a name no point has.
+
+        Examples:
+            >>> tip = hand.get_keypoint("index_finger_tip")
+            >>> print(tip.x, tip.y)
+        """
+        points = self.keypoints or [Keypoint(float(p[0]), float(p[1])) for p in self.landmarks]
+        return _find_keypoint(points, HAND_KEYPOINT_NAMES, which)
 
     def _calculate_finger_angles(self) -> FingerAngles:
         """
@@ -494,8 +588,8 @@ class HandLandmarks:
     def from_message(cls, data: dict, frame_width: int, frame_height: int) -> "HandLandmarks":
         """Create from one hand ``Detection`` of a ``DetectionArray`` message.
 
-        Uses the ``handedness`` scalar (``> 0.5`` = right, MediaPipe's label
-        from the image's point of view) and ``landmark_score`` when present.
+        Uses the ``handedness`` scalar (the probability that it is the
+        person's right hand) and ``landmark_score`` when present.
         """
         detection = Detection.from_message(data, frame_width, frame_height)
         scalars = detection.scalars
@@ -551,16 +645,45 @@ class HandLandmarks:
 @dataclass
 class PoseKeypoints:
     """
-    Body pose estimation result with 17 COCO keypoints.
+    A person's pose: 17 points of the body.
+
+    Each point has a name: ``nose``, ``left_eye``, ``right_eye``,
+    ``left_ear``, ``right_ear``, and ``left_``/``right_`` with ``shoulder``,
+    ``elbow``, ``wrist``, ``hip``, ``knee``, ``ankle``. Left and right are the
+    person's own. The model also places points it cannot see; their
+    ``confidence`` is low.
 
     Attributes:
-        keypoints: List of 17 Keypoint objects
-        confidence: Overall pose confidence
-        bbox: Optional bounding box around the person
+        keypoints: All points, in the order of the COCO data set
+        confidence: How sure the model is that this is a person
+        bbox: Box around the person
+
+    Examples:
+        >>> wrist, shoulder = pose.right_wrist, pose.right_shoulder
+        >>> if wrist and wrist.confidence > 0.5 and wrist.y < shoulder.y:
+        ...     print("The right hand is up.")       # y counts from the top
     """
     keypoints: List[Keypoint]
     confidence: float = 1.0
     bbox: Optional[BoundingBox] = None
+
+    nose = _CocoKeypoint()
+    left_eye = _CocoKeypoint()
+    right_eye = _CocoKeypoint()
+    left_ear = _CocoKeypoint()
+    right_ear = _CocoKeypoint()
+    left_shoulder = _CocoKeypoint()
+    right_shoulder = _CocoKeypoint()
+    left_elbow = _CocoKeypoint()
+    right_elbow = _CocoKeypoint()
+    left_wrist = _CocoKeypoint()
+    right_wrist = _CocoKeypoint()
+    left_hip = _CocoKeypoint()
+    right_hip = _CocoKeypoint()
+    left_knee = _CocoKeypoint()
+    right_knee = _CocoKeypoint()
+    left_ankle = _CocoKeypoint()
+    right_ankle = _CocoKeypoint()
 
     @classmethod
     def from_keypoints_list(cls, keypoints: List[dict], bbox: Optional[dict] = None) -> "PoseKeypoints":
@@ -600,24 +723,16 @@ class PoseKeypoints:
             bbox=detection.bbox,
         )
 
-    def get_keypoint(self, index: int) -> Optional[Keypoint]:
-        """Get keypoint by COCO index (0-16)."""
-        if 0 <= index < len(self.keypoints):
-            return self.keypoints[index]
-        return None
+    def get_keypoint(self, which: Union[int, str]) -> Optional[Keypoint]:
+        """One point by its name (``"left_wrist"``) or COCO number (0-16).
 
-    @property
-    def nose(self) -> Optional[Keypoint]:
-        return self.get_keypoint(POSE_NOSE)
+        Returns:
+            The point, or None if the model did not report it.
 
-    @property
-    def left_shoulder(self) -> Optional[Keypoint]:
-        return self.get_keypoint(POSE_LEFT_SHOULDER)
-
-    @property
-    def right_shoulder(self) -> Optional[Keypoint]:
-        return self.get_keypoint(POSE_RIGHT_SHOULDER)
-
+        Raises:
+            ValueError: for a name no point has.
+        """
+        return _find_keypoint(self.keypoints, COCO_KEYPOINT_NAMES, which)
 
 @dataclass
 class AIModelInfo:
@@ -670,9 +785,10 @@ class CameraFrame:
     Attributes:
         jpeg_bytes: Raw JPEG image data. Empty for frames built by
             :meth:`from_numpy` — use :meth:`to_jpeg` if you need encoded bytes.
-        frame_id: Sequential frame number
-        timestamp_ns: Timestamp in nanoseconds
-        timestamp: Timestamp as float seconds
+        frame_id: Sequential frame number: the same number is the same image.
+        timestamp_ns: When the image arrived on this computer, in nanoseconds
+        timestamp: The same as float seconds
+        age: Seconds since then
     """
     jpeg_bytes: bytes
     frame_id: int = 0
@@ -711,18 +827,24 @@ class CameraFrame:
         """Get timestamp as seconds."""
         return self.timestamp_ns / 1e9
 
+    @property
+    def age(self) -> float:
+        """Seconds since the image arrived on this computer."""
+        return max(0.0, time.time() - self.timestamp)
+
     def to_numpy(self) -> Optional[np.ndarray]:
         """
         Get the frame as a BGR numpy array.
 
-        Returns the pre-decoded array if the frame carries one, otherwise
-        decodes ``jpeg_bytes`` (requires cv2).
+        Decodes ``jpeg_bytes`` (requires cv2) unless the frame carries raw
+        pixels. The array is yours: drawing on it changes neither the frame
+        nor what the AI sees.
 
         Returns:
             BGR image as numpy array, or None if decoding fails.
         """
         if self.array is not None:
-            return self.array
+            return self.array.copy()
         try:
             import cv2
             nparr = np.frombuffer(self.jpeg_bytes, np.uint8)
@@ -761,6 +883,37 @@ class CameraFrame:
             logger.warning(f"Failed to encode JPEG: {e}")
             return None
 
+    def save(self, path: Union[str, Path], quality: int = 90) -> None:
+        """
+        Write the image to a file.
+
+        Args:
+            path: File name; its ending says the format (``.jpg``, ``.png``).
+                Umlauts in the path are fine, which is not the case for
+                ``cv2.imwrite`` on Windows.
+            quality: JPEG quality 1-100, for frames that are not JPEG already.
+
+        Raises:
+            ValueError: for an ending OpenCV has no format for.
+            OSError: if the file cannot be written.
+
+        Examples:
+            >>> robot.camera.get_frame().save("foto.jpg")
+        """
+        path = Path(path)
+        if path.suffix.lower() in (".jpg", ".jpeg"):
+            data = self.to_jpeg(quality)
+        else:
+            import cv2
+            try:
+                ok, encoded = cv2.imencode(path.suffix or ".jpg", self.to_numpy())
+            except cv2.error:
+                ok = False
+            data = encoded.tobytes() if ok else None
+        if not data:
+            raise ValueError(f"Cannot save the image as {path.name!r}. Use .jpg or .png.")
+        path.write_bytes(data)
+
 
 # ==================== RECEIVER HELPERS ====================
 
@@ -772,7 +925,7 @@ class CameraFrameReceiver:
     Similar to AudioStreamReceiver, this class buffers incoming frames
     and provides easy access to the latest frame or all buffered frames.
 
-    Example:
+    Examples:
         >>> receiver = CameraFrameReceiver(max_buffer=30)
         >>> sub = robot.subscribe_camera_image(receiver.on_frame)
         >>> time.sleep(5)
@@ -792,8 +945,9 @@ class CameraFrameReceiver:
         """
         self.max_buffer = max_buffer
         self._frames: Deque[CameraFrame] = deque(maxlen=max(1, int(max_buffer)))
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._frame_count = 0
+        self._arrivals: Deque[float] = deque(maxlen=2)      # time.monotonic()
 
     def on_frame(self, jpeg_bytes: bytes) -> None:
         """
@@ -809,6 +963,8 @@ class CameraFrameReceiver:
                 timestamp_ns=time.time_ns(),
             )
             self._frames.append(frame)
+            self._arrivals.append(time.monotonic())
+            self._lock.notify_all()
 
     def get_latest(self) -> Optional[CameraFrame]:
         """Get the most recent frame, or None if no frames received."""
@@ -816,6 +972,36 @@ class CameraFrameReceiver:
             if self._frames:
                 return self._frames[-1]
             return None
+
+    def wait_for_frame(self, after: int = 0, timeout: float = 5.0) -> Optional[CameraFrame]:
+        """
+        Wait for a frame that is newer than one already seen.
+
+        Args:
+            after: ``frame_id`` of the last frame you have seen.
+            timeout: Longest wait in seconds.
+
+        Returns:
+            The newest frame, or None if no newer one came in time.
+        """
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            while not self._frames or self._frames[-1].frame_id <= after:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._lock.wait(min(remaining, 0.1))    # short: Ctrl+C must get through
+            return self._frames[-1]
+
+    @property
+    def is_current(self) -> bool:
+        """Whether frames still come in: the newest is not older than expected."""
+        with self._lock:
+            if not self._arrivals:
+                return False
+            newest = self._arrivals[-1]
+            interval = newest - self._arrivals[0]
+        return time.monotonic() - newest <= max(STREAM_STALE_SECONDS, 3 * interval)
 
     def get_all(self) -> List[CameraFrame]:
         """Get all buffered frames and clear the buffer."""
@@ -910,7 +1096,7 @@ class AIDetectionReceiver:
 
         Pass this method to ``robot.subscribe_ai_detections()``.
         """
-        now = time.time()
+        now, arrival = time.time(), time.monotonic()
         with self._lock:
             expected = self._expected_model
             sender = message.get("model_id")
@@ -921,7 +1107,7 @@ class AIDetectionReceiver:
             if len(self._results) > self.max_buffer:
                 self._results.pop(0)
 
-            self._frame_times.append(now)
+            self._frame_times.append(arrival)
             if len(self._frame_times) > self._fps_window:
                 self._frame_times.pop(0)
 
@@ -946,25 +1132,32 @@ class AIDetectionReceiver:
         created = float(stamp.get("sec", 0)) + float(stamp.get("nanosec", 0)) * 1e-9
         return (now - created) * 1000.0 if created > 0 else None
 
-    def _wait_for_data(self, timeout: float) -> None:
-        """Wait until data is available or timeout."""
-        if timeout <= 0:
-            return
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            with self._lock:
-                if self._results:
-                    return
+    def _wait_for_data(self, timeout: float, max_age: Optional[float] = None) -> None:
+        """Wait until there is a result (not older than ``max_age``), or timeout."""
+        deadline = time.monotonic() + timeout
+        while True:
             self._new_data.clear()
-            remaining = deadline - time.time()
-            if remaining > 0:
-                self._new_data.wait(timeout=min(0.05, remaining))
+            with self._lock:
+                if self._results and not self._is_older_than(max_age):
+                    return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._new_data.wait(timeout=min(0.05, remaining))
+
+    def _is_older_than(self, max_age: Optional[float]) -> bool:
+        """Whether the newest result came in more than ``max_age`` seconds ago."""
+        return (max_age is not None and bool(self._frame_times)
+                and time.monotonic() - self._frame_times[-1] > max_age)
 
     @property
     def fps(self) -> float:
-        """Messages per second over the last 30 messages."""
+        """Messages per second over the last 30 messages; 0 when none come any more."""
         with self._lock:
             if len(self._frame_times) < 2:
+                return 0.0
+            interval = self._frame_times[-1] - self._frame_times[-2]
+            if self._is_older_than(max(STREAM_STALE_SECONDS, 3 * interval)):
                 return 0.0
             duration = self._frame_times[-1] - self._frame_times[0]
             if duration < 0.001:
@@ -992,25 +1185,25 @@ class AIDetectionReceiver:
                 return self._results[-1]
             return None
 
-    def _results_snapshot(self, latest_only: bool) -> List[dict]:
+    def _results_snapshot(self, latest_only: bool, max_age: Optional[float] = None) -> List[dict]:
         """Copy the buffered results to iterate outside the lock.
 
         With ``latest_only`` this is at most one entry: the newest frame.
         """
         with self._lock:
-            if not self._results:
+            if not self._results or self._is_older_than(max_age):
                 return []
             if latest_only:
                 return [self._results[-1]]
             return list(self._results)
 
-    def _detections_of(self, latest_only: bool, keep=None):
+    def _detections_of(self, latest_only: bool, max_age: Optional[float] = None, keep=None):
         """``(detection dict, frame_width, frame_height)`` for buffered results.
 
         Messages without a frame size (the robot sends 0 when it has no frame
         yet) cannot be normalized and are skipped.
         """
-        for message in self._results_snapshot(latest_only):
+        for message in self._results_snapshot(latest_only, max_age):
             width = int(message.get("frame_width", 0))
             height = int(message.get("frame_height", 0))
             if width <= 0 or height <= 0:
@@ -1023,6 +1216,7 @@ class AIDetectionReceiver:
         self,
         timeout: float = 5.0,
         latest_only: bool = False,
+        max_age: Optional[float] = None,
     ) -> List[Detection]:
         """
         Get buffered detections: every box of every buffered message.
@@ -1044,20 +1238,23 @@ class AIDetectionReceiver:
             timeout: How long to wait for results if buffer is empty.
                      Use timeout=0 for immediate (non-blocking) return.
             latest_only: Return results from the newest frame only.
+            max_age: Ignore the buffer if the newest result is older than
+                this many seconds. None: any age.
 
         Returns:
             List of Detection objects (may be empty if timeout=0 and no data).
         """
-        self._wait_for_data(timeout)
+        self._wait_for_data(timeout, max_age)
         return [
             Detection.from_message(det, width, height)
-            for det, width, height in self._detections_of(latest_only)
+            for det, width, height in self._detections_of(latest_only, max_age)
         ]
 
     def get_hand_landmarks(
         self,
         timeout: float = 5.0,
         latest_only: bool = False,
+        max_age: Optional[float] = None,
     ) -> List[HandLandmarks]:
         """
         Get buffered hand tracking results.
@@ -1072,20 +1269,22 @@ class AIDetectionReceiver:
             timeout: How long to wait for results if buffer is empty.
                      Use timeout=0 for immediate (non-blocking) return.
             latest_only: Return results from the newest frame only.
+            max_age: Ignore results if the newest is older (seconds).
 
         Returns:
             List of HandLandmarks objects with finger angles.
         """
-        self._wait_for_data(timeout)
+        self._wait_for_data(timeout, max_age)
         return [
             HandLandmarks.from_message(det, width, height)
-            for det, width, height in self._detections_of(latest_only, _is_hand)
+            for det, width, height in self._detections_of(latest_only, max_age, _is_hand)
         ]
 
     def get_poses(
         self,
         timeout: float = 5.0,
         latest_only: bool = False,
+        max_age: Optional[float] = None,
     ) -> List[PoseKeypoints]:
         """
         Get buffered pose estimation results.
@@ -1100,14 +1299,15 @@ class AIDetectionReceiver:
             timeout: How long to wait for results if buffer is empty.
                      Use timeout=0 for immediate (non-blocking) return.
             latest_only: Return results from the newest frame only.
+            max_age: Ignore results if the newest is older (seconds).
 
         Returns:
             List of PoseKeypoints objects.
         """
-        self._wait_for_data(timeout)
+        self._wait_for_data(timeout, max_age)
         return [
             PoseKeypoints.from_message(det, width, height)
-            for det, width, height in self._detections_of(latest_only, _is_pose)
+            for det, width, height in self._detections_of(latest_only, max_age, _is_pose)
         ]
 
     def clear(self) -> None:
@@ -1123,6 +1323,29 @@ class AIDetectionReceiver:
         """Total number of results in buffer."""
         with self._lock:
             return len(self._results)
+
+    def warn_about_old_frames(self, latest_only: bool, call: str) -> None:
+        """Point out, once, a read of several frames that was hardly meant.
+
+        Without ``latest_only`` the same physical object appears once per
+        buffered frame. Counting them counts it many times over, and a loop
+        that takes the first match keeps acting on the OLDEST frame, which
+        never moves. Both look like "my code does nothing" rather than like a
+        bug in the read.
+        """
+        buffered = self.result_count
+        if latest_only or buffered <= 1:
+            return
+        hint(
+            "stale-buffer",
+            f"{call}() just returned results from {buffered} different "
+            "frames, not just the current one.\n"
+            "  In a loop this means: the same object is counted once per "
+            "frame, and the FIRST result is the oldest — it never moves.\n"
+            f"  Fix:  {call}(latest_only=True)\n"
+            "  Leave it off only when you deliberately want every frame "
+            "since the last call.",
+        )
 
 
 def _is_hand(det: dict) -> bool:
@@ -1158,7 +1381,7 @@ def parse_detection_message(message: dict) -> List[Union[Detection, HandLandmark
     height = int(message.get("frame_height", 0))
     if width <= 0 or height <= 0:
         return []
-    typed = []
+    typed: List[Union[Detection, HandLandmarks, PoseKeypoints]] = []
     for det in message.get("detections", []):
         if _is_hand(det):
             typed.append(HandLandmarks.from_message(det, width, height))
@@ -1203,7 +1426,7 @@ class AISubsystem:
         """
         self._robot = robot
         self._receivers: Dict[str, AIDetectionReceiver] = {}
-        self._subscriptions: Dict[str, object] = {}
+        self._subscriptions: Dict[str, "Subscription"] = {}
         self._current_model: Optional[str] = None
 
     # --- model lifecycle ------------------------------------------------
@@ -1255,7 +1478,7 @@ class AISubsystem:
                 logger.warning(
                     "A failed start can drop the camera back to colour only, "
                     "which stops the models started before (%s). Check "
-                    "robot.available_models() and start them again if needed.",
+                    "robot.ai.available_models() and start them again if needed.",
                     ", ".join(others),
                 )
             if not already_held:
@@ -1313,7 +1536,7 @@ class AISubsystem:
         Returns:
             True if the model is running; False if the robot refused.
 
-        Example:
+        Examples:
             >>> robot.ai.set_model(AIModel.HAND)
             >>> robot.ai.set_model(AIModel.YOLO26S)
         """
@@ -1416,6 +1639,20 @@ class AISubsystem:
 
     # --- results --------------------------------------------------------
 
+    def _read(self, getter: str, timeout: float, latest_only: bool,
+              model: "Union[AIModel, str, None]") -> list:
+        """Results of a model through one of its receiver's getters."""
+        receiver = self._receiver(model)
+        if latest_only:
+            # "Right now" is unknown once the results stop coming: the
+            # connection is lost, or another program changed the models. A
+            # control loop must not go on steering by the last one.
+            return getattr(receiver, getter)(timeout, latest_only=True,
+                                             max_age=STREAM_STALE_SECONDS)
+        results = getattr(receiver, getter)(timeout)
+        receiver.warn_about_old_frames(latest_only, f"robot.ai.{getter}")
+        return results
+
     def get_detections(
         self,
         timeout: float = 5.0,
@@ -1435,7 +1672,8 @@ class AISubsystem:
 
         Args:
             timeout: How long to wait for results. Use 0 for non-blocking.
-            latest_only: Return results from the newest frame only.
+            latest_only: Return results from the newest frame only; none if
+                the camera has sent nothing for two seconds.
             model: Read this model instead of the current one.
 
         Returns:
@@ -1444,13 +1682,13 @@ class AISubsystem:
         Raises:
             RuntimeError: if no model has been started.
 
-        Example:
+        Examples:
             >>> robot.ai.set_model(AIModel.YOLO26S)
-            >>> while True:  # control loop: only ever the current frame
-            ...     for det in robot.ai.get_detections(timeout=0, latest_only=True):
+            >>> while robot.sleep(0.05):     # control loop: only ever the current frame
+            ...     for det in robot.ai.get_detections(latest_only=True):
             ...         print(f"{det.label}: {det.confidence:.0%}")
         """
-        return self._receiver(model).get_detections(timeout, latest_only=latest_only)
+        return self._read("get_detections", timeout, latest_only, model)
 
     def get_hand_landmarks(
         self,
@@ -1468,21 +1706,22 @@ class AISubsystem:
 
         Args:
             timeout: How long to wait for results. Use 0 for non-blocking.
-            latest_only: Return results from the newest frame only.
+            latest_only: Return results from the newest frame only; none if
+                the camera has sent nothing for two seconds.
             model: Read this model instead of the current one.
 
         Returns:
             List of HandLandmarks objects with finger angles; empty while no
             hand is in view.
 
-        Example:
+        Examples:
             >>> robot.ai.set_model(AIModel.HAND)
             >>> for hand in robot.ai.get_hand_landmarks(latest_only=True):
             ...     print(f"{hand.handedness}: index={hand.finger_angles.index:.0f}°")
             ...     servos = hand.finger_angles.to_servo_values()
             ...     robot.set_joints({"index_left_stretch": servos["index"]})
         """
-        return self._receiver(model).get_hand_landmarks(timeout, latest_only=latest_only)
+        return self._read("get_hand_landmarks", timeout, latest_only, model)
 
     def get_poses(
         self,
@@ -1500,13 +1739,14 @@ class AISubsystem:
 
         Args:
             timeout: How long to wait for results. Use 0 for non-blocking.
-            latest_only: Return results from the newest frame only.
+            latest_only: Return results from the newest frame only; none if
+                the camera has sent nothing for two seconds.
             model: Read this model instead of the current one.
 
         Returns:
             List of PoseKeypoints objects.
         """
-        return self._receiver(model).get_poses(timeout, latest_only=latest_only)
+        return self._read("get_poses", timeout, latest_only, model)
 
     def clear(self) -> None:
         """Clear buffered results of every started model."""
@@ -1536,6 +1776,8 @@ class CameraSubsystem:
         >>> frame = robot.camera.get_frame()
         >>> if frame:
         ...     img = frame.to_numpy()  # Requires OpenCV
+        >>> for frame in robot.camera.frames():    # every new image once
+        ...     ...
     """
 
     def __init__(self, robot: "RealRobotBackend"):
@@ -1547,34 +1789,66 @@ class CameraSubsystem:
         """
         self._robot = robot
         self._receiver = CameraFrameReceiver()
-        self._subscription = None
-        self._depth_subscription = None
+        self._subscription: Optional["Subscription"] = None
+        self._depth_subscription: Optional["Subscription"] = None
+        self._last_id = 0                 # of the frame get_frame() returned last
 
     def _ensure_subscribed(self) -> None:
         """Ensure we're subscribed to camera frames."""
+        self._robot._ensure_connected("robot.camera")
         if self._subscription is None and self._robot.is_connected:
             self._subscription = self._robot.subscribe_camera_image(
                 self._receiver.on_frame
             )
 
-    def get_frame(self, timeout: float = 5.0) -> Optional[CameraFrame]:
+    def get_frame(self, timeout: float = 5.0, new: bool = False) -> Optional[CameraFrame]:
         """
         Get the latest camera frame.
 
         Args:
             timeout: How long to wait for a frame if none available.
+            new: Wait for an image this method has not returned yet. The
+                camera sends about ten images per second; a loop that is
+                faster otherwise gets the same one several times.
 
         Returns:
-            CameraFrame object or None if timeout.
+            CameraFrame object, or None if there is no current image: none
+            came within ``timeout``, or the camera has stopped sending.
         """
         self._ensure_subscribed()
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            frame = self._receiver.get_latest()
-            if frame:
-                return frame
-            time.sleep(0.05)
-        return self._receiver.get_latest()
+        seen = self._last_id if new else 0
+        if not self._receiver.is_current:
+            latest = self._receiver.get_latest()        # an old image does not count
+            seen = max(seen, latest.frame_id if latest else 0)
+        frame = self._receiver.wait_for_frame(after=seen, timeout=timeout)
+        if frame is not None:
+            self._last_id = frame.frame_id
+        return frame
+
+    def frames(self, timeout: float = 5.0) -> Iterator[CameraFrame]:
+        """
+        Every new image, for a ``for`` loop. Works in Webots and on the robot.
+
+        The loop runs as fast as images come. If its body takes longer than
+        that, it gets the newest image next and misses those in between.
+
+        Args:
+            timeout: Longest wait for the next image in seconds. If none
+                comes, the loop ends and the log says so.
+
+        Examples:
+            >>> for frame in robot.camera.frames():
+            ...     cv2.imshow("pib", frame.to_numpy())
+            ...     if cv2.waitKey(1) == ord("q"):
+            ...         break
+        """
+        while True:
+            frame = self.get_frame(timeout=timeout, new=True)
+            if frame is None:
+                logger.warning(
+                    "No new camera image for %g s; the loop over camera.frames() ends.", timeout)
+                return
+            yield frame
 
     def get_frames(self) -> List[CameraFrame]:
         """Get all buffered frames and clear the buffer."""

@@ -17,84 +17,59 @@ Usage:
 
 import argparse
 import sys
+from typing import List, Optional, Tuple
+
+from ..backends.rosbridge import RosConnection, ServiceError
+from ..config import default_host
 
 
-def list_topics(host: str, port: int, filter_pattern: str = None, type_filter: str = None) -> None:
+def list_topics(host: str, port: int = 9090, filter_pattern: Optional[str] = None,
+                type_filter: Optional[str] = None) -> List[Tuple[str, str]]:
     """
-    Connect to robot and list all ROS topics.
+    Connect to the robot and print all ROS topics with their types.
 
     Args:
         host: Robot IP address.
         port: Rosbridge websocket port.
         filter_pattern: Optional pattern to filter topic names (case-insensitive).
         type_filter: Optional pattern to filter message types (case-insensitive).
+
+    Returns:
+        ``(topic, type)`` pairs, sorted by name.
+
+    Raises:
+        ConnectionError: if the robot cannot be reached.
+        ServiceError: if it does not tell its topics.
     """
-    try:
-        import roslibpy
-    except ImportError:
-        print("Error: roslibpy is required.")
-        print("Install with: pip install roslibpy")
-        sys.exit(1)
-
     print(f"Connecting to {host}:{port}...")
-
-    client = roslibpy.Ros(host=host, port=port)
-
+    ros = RosConnection(host, port)
+    ros.open(timeout=10.0)
     try:
-        client.run(timeout=10)
-    except Exception as e:
-        print(f"Error connecting: {e}")
-        sys.exit(1)
+        print("Connected!\n")
+        reply = ros.call("/rosapi/topics", timeout=10.0)
+    finally:
+        ros.close()
 
-    if not client.is_connected:
-        print("Failed to connect to rosbridge server.")
-        print("Check that:")
-        print("  1. The robot is powered on")
-        print("  2. rosbridge_server is running")
-        print(f"  3. The IP address {host} is correct")
-        sys.exit(1)
-
-    print("Connected!\n")
-
-    # Get all topics
-    topics = client.get_topics()
-
-    # Build topic list with types
-    topic_info = []
-    for topic in sorted(topics):
-        topic_type = client.get_topic_type(topic)
-        topic_info.append((topic, topic_type))
-
-    client.close()
-
-    # Apply filters
+    topics = sorted(zip(reply.get("topics", []), reply.get("types", [])))
     if filter_pattern:
-        filter_lower = filter_pattern.lower()
-        topic_info = [(t, ty) for t, ty in topic_info if filter_lower in t.lower()]
-
+        topics = [(t, ty) for t, ty in topics if filter_pattern.lower() in t.lower()]
     if type_filter:
-        type_lower = type_filter.lower()
-        topic_info = [(t, ty) for t, ty in topic_info if type_lower in ty.lower()]
-
-    # Display results
-    if not topic_info:
+        topics = [(t, ty) for t, ty in topics if type_filter.lower() in ty.lower()]
+    if not topics:
         print("No topics found matching the filter criteria.")
-        return
+        return topics
 
     # Calculate column width for alignment
-    max_topic_len = max(len(t) for t, _ in topic_info)
-    col_width = min(max_topic_len + 2, 50)
-
+    col_width = min(max(len(t) for t, _ in topics) + 2, 50)
     print(f"{'TOPIC':<{col_width}} MESSAGE TYPE")
     print("-" * (col_width + 40))
-
-    for topic, topic_type in topic_info:
+    for topic, topic_type in topics:
         print(f"{topic:<{col_width}} {topic_type}")
+    print(f"\nTotal: {len(topics)} topic(s)")
+    return topics
 
-    print(f"\nTotal: {len(topic_info)} topic(s)")
 
-
-def main():
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="List ROS topics from PIB robot's rosbridge server.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -123,8 +98,8 @@ Common topics on PIB robot:
 
     parser.add_argument(
         "--host",
-        default="172.26.34.149",
-        help="Robot IP address (default: 172.26.34.149)",
+        default=default_host(),
+        help="Robot IP address (default: PIB3_HOST, here %(default)s)",
     )
     parser.add_argument(
         "--port",
@@ -143,18 +118,22 @@ Common topics on PIB robot:
         help="Filter by message type (case-insensitive)",
     )
 
-    args = parser.parse_args()
-
-    list_topics(
-        host=args.host,
-        port=args.port,
-        filter_pattern=args.filter_pattern,
-        type_filter=args.type_filter,
-    )
+    args = parser.parse_args(argv)
+    try:
+        list_topics(
+            host=args.host,
+            port=args.port,
+            filter_pattern=args.filter_pattern,
+            type_filter=args.type_filter,
+        )
+    except (ConnectionError, ServiceError) as exc:
+        print(f"Error: {exc}")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
 
 """
 TOPIC                         MESSAGE TYPE

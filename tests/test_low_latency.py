@@ -19,6 +19,7 @@ import threading
 from typing import Dict, List, Optional
 
 from pib3 import Robot
+from pib3.config import default_host
 
 
 # Motor groups (safe subsets for targeted testing)
@@ -68,14 +69,11 @@ class ROSTopicMonitor:
 
     def start(self):
         try:
-            import roslibpy
-            topic = roslibpy.Topic(
-                self.robot._client,
+            self._subscriber = self.robot.ros.subscribe(
                 "/joint_trajectory",
-                "trajectory_msgs/JointTrajectory",
+                "trajectory_msgs/msg/JointTrajectory",
+                self._on_message,
             )
-            topic.subscribe(self._on_message)
-            self._subscriber = topic
             print("[ROS Monitor] Subscribed to /joint_trajectory")
         except Exception as e:
             print(f"[ROS Monitor] Failed to subscribe: {e}")
@@ -235,7 +233,7 @@ def test_ros_topic_population(
                 print(f"           {motor} = {u['positions'][motor]}")
         return True
     else:
-        print(f"    [OK] No ROS topic updates (direct mode bypasses ROS)")
+        print("    [OK] No ROS topic updates (direct mode bypasses ROS)")
         return False
 
 
@@ -273,8 +271,8 @@ def main():
     )
     parser.add_argument(
         "--host",
-        default="172.26.34.149",
-        help="Robot IP address (default: 172.26.34.149)",
+        default=default_host(),
+        help="Robot IP address (default: PIB3_HOST, here %(default)s)",
     )
     parser.add_argument(
         "--motors",

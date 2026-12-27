@@ -1,115 +1,87 @@
 """
-Audio subsystem for PIB robot.
+Audio for pib: play, record and speak, on this computer or on the robot.
 
-This module provides unified audio playback, recording, and TTS capabilities that work
-across both the real robot and Webots simulation.
+Most programs use the methods of ``robot`` and never touch the classes here::
 
-Key Components:
-- AudioOutput: Enum for specifying playback destination (LOCAL, ROBOT, LOCAL_AND_ROBOT)
-- AudioInput: Enum for specifying recording source (LOCAL, ROBOT)
-- AudioDevice: Dataclass representing an audio device (speaker or microphone)
-- PiperTTS: Text-to-speech synthesis using Piper with Thorsten German voice
-- LocalAudioPlayer: Cross-platform local audio playback using sounddevice
-- LocalAudioRecorder: Cross-platform local audio recording using sounddevice
-- RobotAudioPlayer: Send audio to robot via /audio_playback ROS topic
-- RobotAudioRecorder: Receive audio from robot via /audio_stream ROS topic
+    with Robot(host="...") as robot:
+        robot.speak("Hallo, ich bin pib!")                     # on the robot
+        robot.play_file("sound.wav", output=AudioOutput.LOCAL)  # on this computer
+        audio = robot.record_audio(duration=5.0)                # the robot's microphone
+        save_audio_file("recording.wav", audio)
 
-Audio Format (standard throughout):
-- Sample rate: 16000 Hz (16kHz)
-- Channels: 1 (Mono)
-- Bit depth: 16-bit signed integers (int16)
+Audio data is always 16-bit mono (int16), at 16000 samples per second unless
+you name another rate. Functions that take audio also accept what numpy code
+usually produces, floats from -1.0 to 1.0 (see :func:`to_int16`).
 
-Platform-specific requirements:
-- Linux: sudo apt-get install libportaudio2 portaudio19-dev (before installing pib3)
-- macOS: No additional requirements
-- Windows: No additional requirements
-
-Usage:
-    >>> with Robot(host="...") as robot:
-    ...     # Play audio on robot speaker
-    ...     robot.play_audio(audio_data, output=AudioOutput.ROBOT)
-    ...
-    ...     # Play on both local and robot
-    ...     robot.play_file("sound.wav", output=AudioOutput.LOCAL_AND_ROBOT)
-    ...
-    ...     # Text-to-speech (German by default)
-    ...     robot.speak("Hallo, ich bin pib!")
-    ...
-    ...     # Record from local microphone
-    ...     audio = robot.record_audio(duration=5.0, input=AudioInput.LOCAL)
-    ...
-    ...     # Record from robot microphone
-    ...     audio = robot.record_audio(duration=5.0, input=AudioInput.ROBOT)
-    ...
-    ...     # List available devices
-    ...     speakers = list_audio_output_devices()
-    ...     microphones = list_audio_input_devices()
+Playing and recording on this computer needs the optional ``audio`` extra
+(sounddevice, piper-tts); on Linux also PortAudio: ``sudo apt-get install
+libportaudio2 portaudio19-dev``. The robot's own voice, speakers and
+microphone work without it.
 """
 
 import io
 import logging
+import math
 import sys
 import threading
 import time
+import urllib.error
 import wave
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, BinaryIO, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from .._download import CACHE_DIR, download
+from .._threads import BackgroundWorker, wait
+
+if TYPE_CHECKING:
+    from .rosbridge import RosConnection, Subscription
+
 logger = logging.getLogger(__name__)
 
-# Platform-specific installation help for sounddevice (optional extra "audio")
+#: What the functions here accept as audio; see :func:`to_int16`.
+AudioData = Union[bytes, np.ndarray, Sequence[float]]
+
 _AUDIO_EXTRA = '    pip install "pib3[audio] @ git+https://github.com/mamrehn/pib3.git"'
-if sys.platform.startswith('linux'):
-    _SOUNDDEVICE_HELP = (
-        "sounddevice is required for audio playback and recording.\n"
-        "On Linux, first install PortAudio:\n"
-        "    sudo apt-get install libportaudio2 portaudio19-dev\n"
-        "Then install the audio extra:\n"
-        f"{_AUDIO_EXTRA}"
-    )
-else:
-    _SOUNDDEVICE_HELP = (
-        "sounddevice is required for audio playback and recording.\n"
-        "Install the audio extra:\n"
-        f"{_AUDIO_EXTRA}"
-    )
+_SOUNDDEVICE_HELP = (
+    "sounddevice is required to play and record audio on this computer.\n"
+    + ("On Linux, first install PortAudio:\n"
+       "    sudo apt-get install libportaudio2 portaudio19-dev\n"
+       "Then install" if sys.platform.startswith("linux") else "Install")
+    + f" the audio extra:\n{_AUDIO_EXTRA}"
+)
 
-# Audio playback/recording imports
-# Importing `sounddevice` can fail in two ways:
-#  - ImportError when the Python package is not installed
-#  - OSError (or other Exception) when the PortAudio native library is
-#    missing or broken (e.g. "PortAudio library not found").
-#
-# Handle both cases gracefully so that importing `pib3` does not crash on
-# machines where sound support is not available; callers should check
-# `HAS_SOUNDDEVICE` before attempting hardware playback/recording.
-try:
-    import sounddevice as sd
-    HAS_SOUNDDEVICE = True
-except ImportError as e:
-    # The optional "audio" extra is simply not installed: stay quiet on import,
-    # the functions that need it raise with _SOUNDDEVICE_HELP.
-    sd = None
-    HAS_SOUNDDEVICE = False
-    logger.debug(f"sounddevice not installed: {e}")
-except Exception as e:  # noqa: BLE001
-    # Installed, but PortAudio is missing (OSError) or cannot initialise, e.g.
-    # no sound server over SSH or in a VM (sounddevice.PortAudioError, which is
-    # not an OSError). Importing pib3 must not crash because of audio.
-    sd = None
-    HAS_SOUNDDEVICE = False
-    logger.warning(f"sounddevice not available: {e}\n{_SOUNDDEVICE_HELP}")
+_sounddevice_module: Any = None
 
-try:
-    import roslibpy
-    HAS_ROSLIBPY = True
-except ImportError:
-    roslibpy = None
-    HAS_ROSLIBPY = False
+
+def _sounddevice() -> Any:
+    """The ``sounddevice`` package, imported when it is first needed.
+
+    Raises:
+        ImportError: with installation help, if the package, the PortAudio
+            library or a sound system (SSH, virtual machine) is missing.
+    """
+    global _sounddevice_module
+    if _sounddevice_module is None:
+        try:
+            import sounddevice
+        except Exception as exc:
+            raise ImportError(f"{_SOUNDDEVICE_HELP}\n(The reason: {exc})") from exc
+        _sounddevice_module = sounddevice
+    return _sounddevice_module
+
+
+def __getattr__(name: str) -> Any:
+    if name == "HAS_SOUNDDEVICE":
+        try:
+            _sounddevice()
+        except ImportError:
+            return False
+        return True
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ==================== CONSTANTS ====================
@@ -119,24 +91,22 @@ DEFAULT_CHANNELS = 1
 DEFAULT_SAMPLE_WIDTH = 2  # 16-bit = 2 bytes
 DEFAULT_CHUNK_SIZE = 1024
 
-# The robot's audio_player node interprets everything arriving on
-# /audio_playback with its SPEECH_ENCODING, which is hardcoded to
-# 44100 Hz mono int16 (voice_assistant/audio_player.py). The Int16MultiArray
-# message carries no sample rate, so the backend cannot detect a mismatch --
-# audio published at any other rate simply plays at the wrong speed and pitch.
-# RobotAudioPlayer resamples to this rate before publishing.
+# The robot's audio_player node plays everything that arrives on
+# /audio_playback with its SPEECH_ENCODING, 44100 Hz mono int16
+# (voice_assistant/audio_player.py). The message carries no sample rate, so
+# audio published at another rate plays at the wrong speed and pitch.
 ROBOT_PLAYBACK_SAMPLE_RATE = 44100
 
 # Nominal rate of the robot's /audio_stream microphone topic
-# (ros_audio_io/audio_streamer.py, MIC_RATE env, default 16000). The streamer
-# falls back to the device's default rate if 16000 is unsupported, so the
-# authoritative value comes from the get_mic_configuration service --
-# see RobotAudioRecorder.get_mic_configuration().
+# (ros_audio_io/audio_streamer.py, MIC_RATE). The streamer falls back to the
+# microphone's own rate if it lacks this one; the get_mic_configuration
+# service reports the real value.
 ROBOT_MIC_SAMPLE_RATE = 16000
 
 # Piper TTS settings
-PIPER_MODEL_DIR = Path.home() / ".cache" / "pib3" / "piper_models"
+PIPER_MODEL_DIR = CACHE_DIR / "piper_models"
 DEFAULT_PIPER_VOICE = "de_DE-thorsten-high"  # German Thorsten voice
+_PIPER_VOICES_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
 
 
 # ==================== AUDIO ENUMS ====================
@@ -144,16 +114,16 @@ DEFAULT_PIPER_VOICE = "de_DE-thorsten-high"  # German Thorsten voice
 
 class AudioOutput(Enum):
     """
-    Destination for audio playback.
+    Where to play audio.
 
     Attributes:
-        LOCAL: Play on local machine (laptop) speakers only.
-        ROBOT: Play on robot speakers only (via /audio_playback topic).
-        LOCAL_AND_ROBOT: Play on both simultaneously (best-effort sync).
+        LOCAL: The speakers of this computer.
+        ROBOT: The robot's speakers.
+        LOCAL_AND_ROBOT: Both, started at about the same time.
 
     Note:
-        In Webots simulation, ROBOT and LOCAL_AND_ROBOT both resolve to
-        LOCAL-only playback (no duplication).
+        In Webots all three play on this computer: the simulated robot has no
+        speakers.
     """
     LOCAL = "local"
     ROBOT = "robot"
@@ -162,26 +132,174 @@ class AudioOutput(Enum):
 
 class AudioInput(Enum):
     """
-    Source for audio recording.
+    Which microphone to record from.
 
     Attributes:
-        LOCAL: Record from local machine (laptop) microphone.
-        ROBOT: Record from robot's microphone (via /audio_stream topic).
-
-    Note:
-        In Webots simulation, ROBOT resolves to LOCAL recording.
+        LOCAL: The microphone of this computer.
+        ROBOT: The robot's microphone. In Webots this is LOCAL too.
     """
     LOCAL = "local"
     ROBOT = "robot"
 
 
-# ==================== AUDIO DEVICE ====================
+# ==================== AUDIO DATA ====================
+
+#: A float array whose loudest sample is above this holds int16 values, not
+#: samples from -1.0 to 1.0 that overshoot a little.
+_NORMALIZED_PEAK = 8.0
+
+
+def to_int16(data: AudioData) -> np.ndarray:
+    """
+    Audio data as the mono int16 samples pib3 works with.
+
+    - ``bytes`` are 16-bit samples, as in a WAV file.
+    - Whole numbers are samples already.
+    - Floats from -1.0 to 1.0 become -32767 to 32767. A float array with much
+      larger values holds int16 samples and is only rounded.
+    - An array with two dimensions ``(samples, channels)`` is mixed to mono.
+
+    Values beyond the 16-bit range are clipped.
+
+    Raises:
+        ValueError: if the data holds no numbers, or NaN or infinity.
+    """
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return np.frombuffer(data, dtype="<i2")
+    audio = np.asarray(data)
+    if audio.size == 0:
+        return np.zeros(0, dtype=np.int16)
+    if audio.dtype.kind not in "iuf" or audio.ndim > 2:
+        raise ValueError(
+            f"Audio must be bytes or an array of numbers, one per sample; "
+            f"got {type(data).__name__} of {audio.dtype}, shape {audio.shape}."
+        )
+    if audio.dtype == np.int16 and audio.ndim == 1:
+        return audio
+    samples = audio.astype(np.float64)
+    if not np.isfinite(samples).all():
+        raise ValueError("The audio contains NaN or infinite samples.")
+    if audio.dtype.kind == "f" and np.abs(samples).max() <= _NORMALIZED_PEAK:
+        samples *= 32767.0
+    if samples.ndim == 2:
+        # (samples, channels); some packages have it the other way round.
+        channel_axis = 0 if samples.shape[0] <= 8 < samples.shape[1] else 1
+        samples = samples.mean(axis=channel_axis)
+    return np.clip(np.rint(samples), -32768, 32767).astype(np.int16)
+
+
+def resample_audio(
+    audio: np.ndarray,
+    orig_rate: int,
+    target_rate: int = DEFAULT_SAMPLE_RATE,
+) -> np.ndarray:
+    """
+    Convert audio to another sample rate; duration and pitch stay the same.
+
+    Frequencies the new rate cannot represent are filtered out first, so that
+    they do not come back as noise.
+
+    Args:
+        audio: Audio data (see :func:`to_int16`).
+        orig_rate: Its sample rate in Hz.
+        target_rate: The new sample rate in Hz.
+
+    Returns:
+        The audio as int16 samples at ``target_rate``.
+    """
+    samples = to_int16(audio)
+    orig_rate, target_rate = int(orig_rate), int(target_rate)
+    if orig_rate <= 0 or target_rate <= 0:
+        raise ValueError(f"Sample rates must be positive, got {orig_rate} and {target_rate}")
+    if orig_rate == target_rate or not len(samples):
+        return samples
+    from scipy.signal import resample_poly
+
+    divisor = math.gcd(orig_rate, target_rate)
+    resampled = resample_poly(
+        samples.astype(np.float64), target_rate // divisor, orig_rate // divisor)
+    return np.clip(np.rint(resampled), -32768, 32767).astype(np.int16)
+
+
+def load_audio_file(filepath: Union[str, Path, BinaryIO]) -> Tuple[np.ndarray, int]:
+    """
+    Load a WAV file (8, 16, 24 or 32 bit).
+
+    Stereo is mixed to mono; of more than two channels the first is taken,
+    because on a microphone array that is the processed one.
+
+    Args:
+        filepath: Path to the WAV file, or a file opened in binary mode.
+
+    Returns:
+        ``(samples, sample_rate)``, the samples as an int16 array.
+
+    Raises:
+        FileNotFoundError: if there is no such file.
+        ValueError: if it is not a WAV file pib3 can read, e.g. an MP3.
+    """
+    try:
+        source: Any = filepath if hasattr(filepath, "read") else str(filepath)
+        with wave.open(source, "rb") as wav_file:
+            sample_rate = wav_file.getframerate()
+            channels = wav_file.getnchannels()
+            width = wav_file.getsampwidth()
+            frames = wav_file.readframes(wav_file.getnframes())
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(
+            f"{filepath} is not a WAV file that pib3 can read ({exc}). Save it as "
+            f"a WAV file with 16-bit PCM, e.g. with Audacity."
+        ) from exc
+
+    frames = frames[:len(frames) - len(frames) % (width * channels)]
+    audio: np.ndarray
+    if width == 1:                             # unsigned, 128 is silence
+        audio = (np.frombuffer(frames, dtype=np.uint8).astype(np.int16) - 128) * 256
+    elif width == 2:
+        audio = np.frombuffer(frames, dtype="<i2")
+    elif width == 3:                           # keep the upper two bytes
+        audio = np.frombuffer(frames, dtype=np.uint8).reshape(-1, 3)[:, 1:].copy()
+        audio = audio.view("<i2").ravel()
+    elif width == 4:
+        audio = (np.frombuffer(frames, dtype="<i4") >> 16).astype(np.int16)
+    else:
+        raise ValueError(f"{filepath}: {8 * width}-bit samples are not supported.")
+
+    if channels == 2:
+        audio = audio.reshape(-1, 2).mean(axis=1).astype(np.int16)
+    elif channels > 2:
+        audio = audio.reshape(-1, channels)[:, 0]
+    return audio, sample_rate
+
+
+def save_audio_file(
+    filepath: Union[str, Path],
+    audio: AudioData,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> None:
+    """
+    Save audio as a 16-bit mono WAV file.
+
+    Args:
+        filepath: Output file path.
+        audio: Audio data (see :func:`to_int16`).
+        sample_rate: Its sample rate in Hz.
+    """
+    samples = to_int16(audio)
+    with wave.open(str(filepath), "wb") as wav_file:
+        wav_file.setnchannels(DEFAULT_CHANNELS)
+        wav_file.setsampwidth(DEFAULT_SAMPLE_WIDTH)
+        wav_file.setframerate(int(sample_rate))
+        wav_file.writeframes(samples.astype("<i2").tobytes())
+
+
+# ==================== AUDIO DEVICES ====================
 
 
 @dataclass
 class AudioDevice:
     """
-    Represents an audio device (speaker or microphone).
+    A speaker or microphone of this computer.
 
     Attributes:
         index: Device index for sounddevice.
@@ -199,12 +317,13 @@ class AudioDevice:
     is_output: bool
 
     def __str__(self) -> str:
-        device_type = []
-        if self.is_input:
-            device_type.append("input")
-        if self.is_output:
-            device_type.append("output")
-        return f"[{self.index}] {self.name} ({', '.join(device_type)})"
+        kinds = [kind for kind, has in (("input", self.is_input), ("output", self.is_output))
+                 if has]
+        return f"[{self.index}] {self.name} ({', '.join(kinds)})"
+
+
+#: How a device can be chosen: its index, a part of its name, or an AudioDevice.
+DeviceType = Union[int, str, AudioDevice]
 
 
 def list_audio_devices(
@@ -212,7 +331,7 @@ def list_audio_devices(
     output: bool = True,
 ) -> List[AudioDevice]:
     """
-    List available audio devices.
+    List this computer's audio devices.
 
     Args:
         input: Include input (microphone) devices.
@@ -224,7 +343,7 @@ def list_audio_devices(
     Raises:
         ImportError: If sounddevice is not available.
 
-    Example:
+    Examples:
         >>> # List all devices
         >>> devices = list_audio_devices()
         >>>
@@ -234,37 +353,17 @@ def list_audio_devices(
         >>> # List only speakers
         >>> speakers = list_audio_devices(input=False, output=True)
     """
-    if not HAS_SOUNDDEVICE:
-        raise ImportError(_SOUNDDEVICE_HELP)
-
     devices = []
-    for i, dev in enumerate(sd.query_devices()):
-        is_input = dev['max_input_channels'] > 0
-        is_output = dev['max_output_channels'] > 0
-
-        # Filter based on requested device types
-        if not input and is_input and not is_output:
-            continue
-        if not output and is_output and not is_input:
-            continue
-        if not input and not output:
-            continue
-
-        # Include device if it matches requested type
-        include = False
-        if input and is_input:
-            include = True
-        if output and is_output:
-            include = True
-
-        if include:
+    for index, info in enumerate(_sounddevice().query_devices()):
+        inputs, outputs = info["max_input_channels"], info["max_output_channels"]
+        if (input and inputs > 0) or (output and outputs > 0):
             devices.append(AudioDevice(
-                index=i,
-                name=dev['name'],
-                channels=max(dev['max_input_channels'], dev['max_output_channels']),
-                sample_rate=dev['default_samplerate'],
-                is_input=is_input,
-                is_output=is_output,
+                index=index,
+                name=info["name"],
+                channels=max(inputs, outputs),
+                sample_rate=info["default_samplerate"],
+                is_input=inputs > 0,
+                is_output=outputs > 0,
             ))
     return devices
 
@@ -293,215 +392,200 @@ def list_audio_output_devices() -> List[AudioDevice]:
     return list_audio_devices(input=False, output=True)
 
 
-def get_default_audio_input_device() -> Optional[AudioDevice]:
-    """
-    Get the default audio input (microphone) device.
-
-    Returns:
-        Default input AudioDevice or None if not available.
-    """
-    if not HAS_SOUNDDEVICE:
-        return None
+def _default_device(kind: str) -> Optional[AudioDevice]:
     try:
-        idx = sd.default.device[0]
-        if idx is None:
-            return None
-        devices = list_audio_devices()
-        for d in devices:
-            if d.index == idx and d.is_input:
-                return d
-        # Fallback: return first input device
-        for d in devices:
-            if d.is_input:
-                return d
+        index = _sounddevice().query_devices(kind=kind)["index"]
+        return next((d for d in list_audio_devices() if d.index == index), None)
+    except Exception:       # sounddevice raises if the system has no default
         return None
-    except Exception:
-        return None
+
+
+def get_default_audio_input_device() -> Optional[AudioDevice]:
+    """The system's default microphone, or None if there is none."""
+    return _default_device("input")
 
 
 def get_default_audio_output_device() -> Optional[AudioDevice]:
+    """The system's default speaker, or None if there is none."""
+    return _default_device("output")
+
+
+def find_audio_device(device: DeviceType, kind: str) -> AudioDevice:
     """
-    Get the default audio output (speaker) device.
+    The device that an index, a part of its name or an AudioDevice stands for.
 
-    Returns:
-        Default output AudioDevice or None if not available.
+    Args:
+        device: What to look for. Upper and lower case do not matter.
+        kind: ``"input"`` or ``"output"``.
+
+    Raises:
+        ValueError: if there is no such device, naming those that exist.
     """
-    if not HAS_SOUNDDEVICE:
-        return None
-    try:
-        idx = sd.default.device[1]
-        if idx is None:
-            return None
-        devices = list_audio_devices()
-        for d in devices:
-            if d.index == idx and d.is_output:
-                return d
-        # Fallback: return first output device
-        for d in devices:
-            if d.is_output:
-                return d
-        return None
-    except Exception:
-        return None
+    if isinstance(device, AudioDevice):
+        return device
+    devices = list_audio_devices(input=kind == "input", output=kind == "output")
+    if isinstance(device, int) and not isinstance(device, bool):
+        found = [d for d in devices if d.index == device]
+    elif isinstance(device, str):
+        found = [d for d in devices if device.lower() in d.name.lower()]
+    else:
+        raise ValueError(
+            f"An audio device is an index, a name or an AudioDevice, got {device!r}.")
+    if not found:
+        known = ", ".join(str(d) for d in devices) or "none"
+        raise ValueError(f"There is no {kind} device {device!r}. Available: {known}.")
+    return found[0]
 
 
-# ==================== LOCAL AUDIO PLAYER ====================
+class _LocalDevice:
+    """What the player and the recorder share: the choice of their device."""
 
+    _kind = ""
 
-class LocalAudioPlayer:
-    """
-    Cross-platform local audio playback using sounddevice.
-
-    Plays audio through the local machine's speakers.
-    """
-
-    def __init__(self, device: Optional[Union[int, str, AudioDevice]] = None):
+    def __init__(self, device: Optional[DeviceType] = None):
         """
-        Initialize local audio player.
-
         Args:
-            device: Output device - can be index (int), name (str), or AudioDevice.
-                    If None, uses system default.
-        """
-        if not HAS_SOUNDDEVICE:
-            raise ImportError(_SOUNDDEVICE_HELP)
+            device: Index, part of the name or AudioDevice; None = the
+                system's default.
 
-        self._device = self._resolve_device(device)
-        self._stream = None
+        Raises:
+            ImportError: if this computer cannot play or record audio.
+        """
+        _sounddevice()
+        self._device: Optional[int] = None
+        self.set_device(device)
+
+    @property
+    def device(self) -> Optional[int]:
+        """Index of the chosen device; None = the system's default."""
+        return self._device
+
+    def set_device(self, device: Optional[DeviceType]) -> None:
+        """Choose the device: an index, a part of its name, an AudioDevice or None."""
+        self._device = None if device is None else find_audio_device(device, self._kind).index
+
+    def _open(self, stream_type: str, sample_rate: int) -> Tuple[Any, int]:
+        """A mono stream at ``sample_rate``, or at the device's own rate if it
+        cannot do that; and the rate it runs at."""
+        sounddevice = _sounddevice()
+        rate = int(sample_rate)
+        make = getattr(sounddevice, stream_type)
+        try:
+            return make(samplerate=rate, channels=1, dtype="int16", device=self._device), rate
+        except sounddevice.PortAudioError:
+            own = int(sounddevice.query_devices(self._device, self._kind)["default_samplerate"])
+            if own == rate:
+                raise
+            return make(samplerate=own, channels=1, dtype="int16", device=self._device), own
+
+
+# ==================== THIS COMPUTER ====================
+
+
+class LocalAudioPlayer(_LocalDevice):
+    """Plays audio on this computer. A new sound replaces the one still playing."""
+
+    _kind = "output"
+
+    def __init__(self, device: Optional[DeviceType] = None):
+        super().__init__(device)
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
-
-    def _resolve_device(self, device: Optional[Union[int, str, AudioDevice]]) -> Optional[int]:
-        """Resolve device parameter to device index."""
-        if device is None:
-            return None
-        if isinstance(device, AudioDevice):
-            return device.index
-        if isinstance(device, int):
-            return device
-        if isinstance(device, str):
-            # Search by name
-            for d in list_audio_output_devices():
-                if device.lower() in d.name.lower():
-                    return d.index
-            raise ValueError(f"Output device not found: {device}")
-        raise ValueError(f"Invalid device type: {type(device)}")
+        self._finished = threading.Event()
+        self._finished.set()
 
     def play(
         self,
-        data: Union[bytes, np.ndarray, List[int]],
+        data: AudioData,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         block: bool = True,
     ) -> bool:
         """
-        Play audio data through local speakers.
+        Play audio.
 
         Args:
-            data: Audio data as bytes, numpy array (int16), or list of int16.
-            sample_rate: Sample rate in Hz (default: 16000).
-            block: If True, wait for playback to complete.
+            data: Audio data (see :func:`to_int16`).
+            sample_rate: Its sample rate in Hz.
+            block: If True, wait until it has been played or :meth:`stop` was
+                called.
 
         Returns:
-            True if playback started/completed successfully.
+            True if playback started.
         """
-        # Convert to numpy int16 array
-        if isinstance(data, bytes):
-            audio = np.frombuffer(data, dtype=np.int16)
-        elif isinstance(data, list):
-            audio = np.array(data, dtype=np.int16)
-        elif isinstance(data, np.ndarray):
-            audio = data.astype(np.int16)
-        else:
-            raise ValueError(f"Unsupported audio data type: {type(data)}")
-
-        # Convert to float32 for sounddevice (range -1 to 1)
-        audio_float = audio.astype(np.float32) / 32768.0
-
+        audio = to_int16(data)
         with self._lock:
             self.stop()
-            self._stop_event.clear()
-
+            # Events per sound: a late stop() must not end the next one. They
+            # are in place before the device opens, which can take a while: a
+            # stop() in between holds for this sound.
+            stop, finished = threading.Event(), threading.Event()
+            self._stop_event, self._finished = stop, finished
+            stream: Any = None
             try:
-                if block:
-                    sd.play(audio_float, samplerate=sample_rate, device=self._device)
-                    sd.wait()
-                else:
-                    sd.play(audio_float, samplerate=sample_rate, device=self._device)
-                return True
-            except Exception as e:
-                logger.warning(f"Local audio playback failed: {e}")
+                stream, rate = self._open("OutputStream", sample_rate)
+                stream.start()
+                audio = resample_audio(audio, sample_rate, rate)
+                threading.Thread(target=self._write, args=(stream, audio, rate, stop, finished),
+                                 name="pib3 audio", daemon=True).start()
+            except BaseException as exc:
+                if stream is not None:
+                    stream.close()
+                finished.set()
+                if not isinstance(exc, Exception):
+                    raise
+                logger.warning("Cannot play audio on this computer: %s", exc)
                 return False
-
-    def stop(self) -> None:
-        """Stop current playback."""
-        self._stop_event.set()
-        try:
-            sd.stop()
-        except Exception:
-            pass
-
-    def is_playing(self) -> bool:
-        """Check if audio is currently playing."""
-        try:
-            return sd.get_stream() is not None and sd.get_stream().active
-        except Exception:
-            return False
+        if block:
+            try:
+                wait(finished)
+            except BaseException:
+                self.stop()
+                raise
+        return True
 
     @property
-    def device(self) -> Optional[int]:
-        """Get the current device index."""
-        return self._device
+    def finished(self) -> threading.Event:
+        """Set when the sound that was started last has ended (or none was)."""
+        return self._finished
 
-    def set_device(self, device: Optional[Union[int, str, AudioDevice]]) -> None:
-        """
-        Set the output device.
+    @staticmethod
+    def _write(stream: Any, audio: np.ndarray, sample_rate: int,
+               stop: threading.Event, finished: threading.Event) -> None:
+        chunk = max(1, int(sample_rate) // 20)
+        try:
+            for start in range(0, len(audio), chunk):
+                if stop.is_set():
+                    stream.abort()
+                    break
+                stream.write(audio[start:start + chunk].reshape(-1, 1))
+            else:
+                stream.stop()              # waits for what is still buffered
+        except Exception as exc:
+            logger.warning("Audio playback on this computer broke off: %s", exc)
+        finally:
+            stream.close()
+            finished.set()
 
-        Args:
-            device: Output device - can be index (int), name (str), or AudioDevice.
-        """
-        self._device = self._resolve_device(device)
+    def stop(self) -> None:
+        """Stop the sound that is playing."""
+        self._stop_event.set()
+        wait(self._finished, timeout=1.0)
+
+    def is_playing(self) -> bool:
+        """Whether a sound is playing."""
+        return not self._finished.is_set()
 
 
-# ==================== LOCAL AUDIO RECORDER ====================
+class LocalAudioRecorder(_LocalDevice):
+    """Records from a microphone of this computer."""
 
+    _kind = "input"
 
-class LocalAudioRecorder:
-    """
-    Cross-platform local audio recording using sounddevice.
-
-    Records audio from the local machine's microphone.
-    """
-
-    def __init__(self, device: Optional[Union[int, str, AudioDevice]] = None):
-        """
-        Initialize local audio recorder.
-
-        Args:
-            device: Input device - can be index (int), name (str), or AudioDevice.
-                    If None, uses system default.
-        """
-        if not HAS_SOUNDDEVICE:
-            raise ImportError(_SOUNDDEVICE_HELP)
-
-        self._device = self._resolve_device(device)
-        self._recording = False
+    def __init__(self, device: Optional[DeviceType] = None):
+        super().__init__(device)
         self._lock = threading.Lock()
-
-    def _resolve_device(self, device: Optional[Union[int, str, AudioDevice]]) -> Optional[int]:
-        """Resolve device parameter to device index."""
-        if device is None:
-            return None
-        if isinstance(device, AudioDevice):
-            return device.index
-        if isinstance(device, int):
-            return device
-        if isinstance(device, str):
-            # Search by name
-            for d in list_audio_input_devices():
-                if device.lower() in d.name.lower():
-                    return d.index
-            raise ValueError(f"Input device not found: {device}")
-        raise ValueError(f"Invalid device type: {type(device)}")
+        self._recording = False
+        self._stop_event = threading.Event()
 
     def record(
         self,
@@ -509,33 +593,31 @@ class LocalAudioRecorder:
         sample_rate: int = DEFAULT_SAMPLE_RATE,
     ) -> np.ndarray:
         """
-        Record audio for a specified duration.
+        Record for a fixed time.
 
         Args:
-            duration: Recording duration in seconds.
+            duration: Seconds to record.
             sample_rate: Sample rate in Hz (default: 16000).
 
         Returns:
-            Audio data as numpy array of int16 samples.
+            The recording as int16 samples; shorter if :meth:`stop` ended it.
         """
         with self._lock:
+            self._stop_event.clear()
             self._recording = True
+            chunks = []
             try:
-                num_samples = int(duration * sample_rate)
-                audio_float = sd.rec(
-                    num_samples,
-                    samplerate=sample_rate,
-                    channels=DEFAULT_CHANNELS,
-                    dtype=np.float32,
-                    device=self._device,
-                )
-                sd.wait()
-
-                # Convert to int16
-                audio = (audio_float.flatten() * 32767).astype(np.int16)
-                return audio
+                stream, rate = self._open("InputStream", sample_rate)
+                missing = round(duration * rate)
+                with stream:
+                    while missing > 0 and not self._stop_event.is_set():
+                        frames, _overflowed = stream.read(min(missing, rate // 20 or 1))
+                        chunks.append(frames[:, 0].copy())
+                        missing -= len(frames)
             finally:
                 self._recording = False
+        audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.int16)
+        return resample_audio(audio, rate, sample_rate)
 
     def record_until_stopped(
         self,
@@ -543,276 +625,276 @@ class LocalAudioRecorder:
         max_duration: float = 300.0,
     ) -> np.ndarray:
         """
-        Start recording and continue until stop() is called.
+        Record until another thread calls :meth:`stop`.
 
         Args:
             sample_rate: Sample rate in Hz (default: 16000).
-            max_duration: Maximum recording duration in seconds (default: 5 minutes).
+            max_duration: Longest recording in seconds (default: 5 minutes).
 
         Returns:
-            Audio data as numpy array of int16 samples.
-
-        Note:
-            Call stop() from another thread to end recording early.
+            The recording as int16 samples.
         """
-        with self._lock:
-            self._recording = True
-            try:
-                num_samples = int(max_duration * sample_rate)
-                audio_float = sd.rec(
-                    num_samples,
-                    samplerate=sample_rate,
-                    channels=DEFAULT_CHANNELS,
-                    dtype=np.float32,
-                    device=self._device,
-                )
-
-                # Wait for recording to complete or stop() to be called
-                while self._recording and sd.get_stream() and sd.get_stream().active:
-                    time.sleep(0.1)
-
-                sd.stop()
-
-                # Trim to actual recorded length
-                # (approximation based on how much was filled)
-                audio = (audio_float.flatten() * 32767).astype(np.int16)
-                # Remove trailing zeros
-                nonzero = np.nonzero(audio)[0]
-                if len(nonzero) > 0:
-                    audio = audio[:nonzero[-1] + 1]
-                return audio
-            finally:
-                self._recording = False
+        return self.record(max_duration, sample_rate)
 
     def stop(self) -> None:
-        """Stop current recording."""
-        self._recording = False
-        try:
-            sd.stop()
-        except Exception:
-            pass
+        """End the running recording; it returns what it has so far."""
+        self._stop_event.set()
 
     def is_recording(self) -> bool:
-        """Check if currently recording."""
+        """Whether a recording is running."""
         return self._recording
 
-    @property
-    def device(self) -> Optional[int]:
-        """Get the current device index."""
-        return self._device
 
-    def set_device(self, device: Optional[Union[int, str, AudioDevice]]) -> None:
-        """
-        Set the input device.
+# ==================== THE ROBOT ====================
 
-        Args:
-            device: Input device - can be index (int), name (str), or AudioDevice.
-        """
-        self._device = self._resolve_device(device)
+_INT16_ARRAY = "std_msgs/msg/Int16MultiArray"
 
 
-# ==================== ROBOT AUDIO PLAYER ====================
+def _split_at_quiet_points(samples: np.ndarray, longest: int, search: int) -> List[np.ndarray]:
+    """Cut audio into pieces of at most ``longest`` samples.
+
+    Each cut goes to the quietest spot within the last ``search`` samples of
+    a piece, where a short gap is hard to hear.
+    """
+    pieces, window = [], max(1, search // 50)
+    while len(samples) > longest:
+        loudness = np.abs(samples[longest - search:longest].astype(np.int64))
+        total = np.concatenate(([0], np.cumsum(loudness)))
+        quietest = int(np.argmin(total[window:] - total[:-window]))
+        cut = longest - search + quietest + window // 2
+        pieces.append(samples[:cut])
+        samples = samples[cut:]
+    pieces.append(samples)
+    return pieces
 
 
 class RobotAudioPlayer:
     """
-    Send audio to robot for playback via /audio_playback ROS topic.
+    Plays audio on the robot's speakers through the ``/audio_playback`` topic.
 
-    The robot's audio_player node subscribes to this topic and plays
-    received audio through the robot's speakers.
+    Long audio goes out in pieces of a few seconds: rosbridge closes the
+    connection when a message exceeds 10 MB, which is half a minute of audio,
+    and the robot can only be silenced between two messages.
     """
 
     TOPIC_NAME = "/audio_playback"
-    TOPIC_TYPE = "std_msgs/msg/Int16MultiArray"
+    TOPIC_TYPE = _INT16_ARRAY
+    CLEAR_SERVICE = "/clear_playback_queue"
 
     #: Rate the backend plays this topic at, regardless of what we send.
     PLAYBACK_RATE = ROBOT_PLAYBACK_SAMPLE_RATE
 
-    def __init__(self, client: "roslibpy.Ros"):
-        """
-        Initialize robot audio player.
+    #: Longest piece in seconds, and how far (s) a cut may move to a pause.
+    PIECE_SECONDS = 5.0
+    CUT_SEARCH_SECONDS = 1.5
 
+    #: Send a piece this long (s) before its turn.
+    LEAD_SECONDS = 2.0
+
+    def __init__(self, ros: "RosConnection"):
+        """
         Args:
-            client: Connected roslibpy.Ros instance.
+            ros: The connection to the robot, ``robot.ros``.
         """
-        if not HAS_ROSLIBPY:
-            raise ImportError("roslibpy is required for robot audio.")
-
-        self._client = client
-        self._topic = roslibpy.Topic(
-            client,
-            self.TOPIC_NAME,
-            self.TOPIC_TYPE,
-        )
+        self._ros = ros
+        self._sender = BackgroundWorker("pib3 audio")
+        self._stop_event = threading.Event()
+        self._hurry = threading.Event()
+        self._finished_at = 0.0          # time.monotonic() when all is played
 
     def play(
         self,
-        data: Union[bytes, np.ndarray, List[int]],
+        data: AudioData,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         block: bool = True,
     ) -> bool:
         """
-        Send audio to robot for playback.
-
-        The robot plays this topic at a fixed
-        :data:`ROBOT_PLAYBACK_SAMPLE_RATE` (44100 Hz) and the message carries
-        no rate field, so ``data`` is resampled from ``sample_rate`` to that
-        rate before publishing. Passing the true rate of your samples is what
-        makes playback come out at the right speed.
+        Play audio on the robot, after what it is still playing.
 
         Args:
-            data: Audio data as bytes, numpy array (int16), or list of int16.
-            sample_rate: Sample rate of ``data`` in Hz (default: 16000).
-            block: If True, wait estimated playback duration.
+            data: Audio data (see :func:`to_int16`).
+            sample_rate: Its sample rate in Hz; pib3 converts it to the
+                44100 Hz the robot expects.
+            block: If True, wait until it should have been played. The robot
+                does not report that, so the time is calculated.
 
         Returns:
-            True if audio was sent successfully.
+            True if the audio was sent, or will be (``block=False``).
         """
-        if not self._client.is_connected:
-            logger.warning("Cannot play on robot: not connected")
+        if not self._ros.is_connected:
+            logger.warning("Cannot play audio on the robot: not connected.")
             return False
-
-        # Normalise to an int16 array
-        if isinstance(data, bytes):
-            samples = np.frombuffer(data, dtype=np.int16)
-        elif isinstance(data, np.ndarray):
-            samples = data.astype(np.int16)
-        elif isinstance(data, list):
-            samples = np.asarray(data, dtype=np.int16)
-        else:
-            raise ValueError(f"Unsupported audio data type: {type(data)}")
-
-        # The backend has no way to be told the rate, so match its expectation.
-        if sample_rate != self.PLAYBACK_RATE:
-            samples = resample_audio(samples, sample_rate, self.PLAYBACK_RATE)
-
-        int_data = samples.tolist()
-
-        # Construct Int16MultiArray message
-        msg = roslibpy.Message({
-            "layout": {"dim": [], "data_offset": 0},
-            "data": int_data,
-        })
-
-        try:
-            self._topic.publish(msg)
-
-            if block:
-                # Estimate playback duration and wait. int_data is already at
-                # PLAYBACK_RATE, which is the rate it will actually play at.
-                duration = len(int_data) / self.PLAYBACK_RATE
-                time.sleep(duration)
-
+        rate = self.PLAYBACK_RATE
+        samples = resample_audio(to_int16(data), sample_rate, rate)
+        if not len(samples):
             return True
-        except Exception as e:
-            logger.warning(f"Failed to send audio to robot: {e}")
-            return False
+        pieces = _split_at_quiet_points(
+            samples, int(self.PIECE_SECONDS * rate), int(self.CUT_SEARCH_SECONDS * rate))
+        stop, sent = self._stop_event, []
+        done = self._sender.submit(lambda: sent.append(self._send(pieces, stop)))
+        if not block:
+            return True
+        try:
+            wait(done)
+            return bool(sent and sent[0]) and not wait(stop, self._finished_at - time.monotonic())
+        except KeyboardInterrupt:
+            self.stop()
+            raise
+
+    def _send(self, pieces: List[np.ndarray], stop: threading.Event) -> bool:
+        """Send every piece shortly before its turn."""
+        due = max(time.monotonic(), self._finished_at)
+        for piece in pieces:
+            while due - self.LEAD_SECONDS > time.monotonic() and not self._hurry.is_set():
+                if stop.wait(0.05):
+                    break
+            if stop.is_set():
+                return False
+            try:
+                self._ros.publish(self.TOPIC_NAME, self.TOPIC_TYPE, {
+                    "layout": {"dim": [], "data_offset": 0},
+                    "data": piece.tolist(),
+                })
+            except Exception as exc:
+                logger.warning("The audio did not reach the robot: %s", exc)
+                return False
+            due = max(due, time.monotonic()) + len(piece) / self.PLAYBACK_RATE
+            self._finished_at = due
+        return True
 
     def stop(self) -> None:
-        """Stop playback (sends empty message to clear queue)."""
-        if self._client.is_connected:
+        """
+        Silence the robot: drop everything that waits to be played.
+
+        This includes speech. A piece the robot is playing already runs to
+        its end, so it can take up to :attr:`PIECE_SECONDS` seconds.
+        """
+        self._sender.clear()
+        self._stop_event.set()
+        self._stop_event = threading.Event()
+        self._finished_at = 0.0
+        if self._ros.is_connected:
             try:
-                msg = roslibpy.Message({
-                    "layout": {"dim": [], "data_offset": 0},
-                    "data": [],
-                })
-                self._topic.publish(msg)
-            except Exception:
-                pass
+                self._ros.call(self.CLEAR_SERVICE, timeout=2.0)
+            except Exception as exc:
+                logger.warning("The robot's playback queue was not cleared: %s", exc)
+
+    def close(self) -> None:
+        """Hand over what is still waiting; the robot plays it on its own."""
+        self._hurry.set()
+        if not self._sender.finish(timeout=5.0):
+            self._sender.clear()
+            self._stop_event.set()
+            logger.warning("The program ended before all audio had been sent to the robot.")
+
+    def cancel(self) -> None:
+        """Send nothing more. What the robot has already, it still plays."""
+        self._sender.clear()
+        self._stop_event.set()
 
 
-# ==================== ROBOT AUDIO RECORDER ====================
+class _SampleBuffer:
+    """int16 samples in the order they arrive, with an upper limit."""
+
+    def __init__(self, longest: Optional[int] = None):
+        self._longest = longest
+        self._chunks: List[np.ndarray] = []
+        self._count = 0
+        self._changed = threading.Condition()
+
+    def append(self, samples: AudioData) -> None:
+        chunk = np.array(samples, dtype=np.int16).ravel()
+        with self._changed:
+            self._chunks.append(chunk)
+            self._count += len(chunk)
+            while self._longest is not None and self._count > self._longest:
+                excess = self._count - self._longest       # the oldest go first
+                oldest = self._chunks[0]
+                if len(oldest) <= excess:
+                    self._chunks.pop(0)
+                else:
+                    self._chunks[0] = oldest[excess:]
+                self._count -= min(len(oldest), excess)
+            self._changed.notify_all()
+
+    def __len__(self) -> int:
+        with self._changed:
+            return self._count
+
+    def get(self) -> np.ndarray:
+        with self._changed:
+            return np.concatenate(self._chunks) if self._chunks else np.zeros(0, np.int16)
+
+    def clear(self) -> None:
+        with self._changed:
+            self._chunks.clear()
+            self._count = 0
+
+    def wait_for(self, count: int, timeout: float) -> bool:
+        """Wait until ``count`` samples are there."""
+        deadline = time.monotonic() + timeout
+        with self._changed:
+            while self._count < count:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._changed.wait(min(remaining, 0.1))
+        return True
 
 
 class RobotAudioRecorder:
     """
-    Record audio from the robot's microphone via the /audio_stream ROS topic.
+    Records from the robot's microphone through the ``/audio_stream`` topic.
 
-    /audio_stream is published by the backend's ros_audio_io audio_streamer
-    node: one selected channel of the USB mic array (e.g. ReSpeaker v3.x),
-    as mono int16 PCM. The stream's true sample rate is reported by the
-    get_mic_configuration service -- the streamer requests MIC_RATE (16000 by
-    default) but falls back to the device's default rate if that is refused,
-    so do not assume 16000. Use :attr:`sample_rate`.
+    The robot streams one channel of its microphone array as mono int16. It
+    asks for 16000 samples per second but falls back to the microphone's own
+    rate; :attr:`sample_rate` is the real one.
     """
 
     TOPIC_NAME = "/audio_stream"
-    TOPIC_TYPE = "std_msgs/msg/Int16MultiArray"
+    TOPIC_TYPE = _INT16_ARRAY
     MIC_CONFIG_SERVICE = "/get_mic_configuration"
-    MIC_CONFIG_SERVICE_TYPE = "datatypes/srv/GetMicConfiguration"
 
-    def __init__(self, client: "roslibpy.Ros"):
+    #: Seconds without any sound data after which a recording gives up.
+    START_TIMEOUT = 3.0
+
+    def __init__(self, ros: "RosConnection"):
         """
-        Initialize robot audio recorder.
-
         Args:
-            client: Connected roslibpy.Ros instance.
+            ros: The connection to the robot, ``robot.ros``.
         """
-        if not HAS_ROSLIBPY:
-            raise ImportError("roslibpy is required for robot audio.")
-
-        self._client = client
-        self._topic = roslibpy.Topic(
-            client,
-            self.TOPIC_NAME,
-            self.TOPIC_TYPE,
-        )
-        self._buffer: List[int] = []
-        self._lock = threading.Lock()
-        self._recording = False
-        self._subscription_active = False
-        self._mic_config: Optional[dict] = None
+        self._ros = ros
+        self._buffer = _SampleBuffer()
+        self._subscription: Optional["Subscription"] = None
+        self._sample_rate: Optional[int] = None
 
     def get_mic_configuration(self, timeout: float = 5.0) -> Optional[dict]:
         """
-        Query the robot's actual microphone configuration.
+        Ask the robot for its microphone settings.
 
         Returns:
             Dict with ``mic_channels``, ``chunk_size``, ``audio_format`` (a
             PyAudio format constant) and ``sample_rate``, or None if the
-            service did not answer (e.g. ros_audio_io is not running).
+            robot's audio program (ros_audio_io) does not answer.
         """
-        if not self._client.is_connected:
-            return None
-
-        service = roslibpy.Service(
-            self._client,
-            self.MIC_CONFIG_SERVICE,
-            self.MIC_CONFIG_SERVICE_TYPE,
-        )
         try:
-            result = service.call(roslibpy.ServiceRequest({}), timeout=timeout)
-        except Exception as e:
-            logger.warning(f"get_mic_configuration failed: {e}")
+            return self._ros.call(self.MIC_CONFIG_SERVICE, timeout=timeout)
+        except Exception as exc:
+            logger.warning("The robot does not tell its microphone settings: %s", exc)
             return None
-
-        self._mic_config = dict(result)
-        return self._mic_config
 
     @property
     def sample_rate(self) -> int:
         """
-        Actual sample rate of /audio_stream in Hz.
+        Sample rate of the robot's microphone in Hz.
 
-        Queried once from get_mic_configuration and cached; falls back to
-        :data:`ROBOT_MIC_SAMPLE_RATE` (16000) if the service is unavailable.
+        Asked once per connection; :data:`ROBOT_MIC_SAMPLE_RATE` (16000) if
+        the robot does not tell.
         """
-        if self._mic_config is None:
-            self.get_mic_configuration()
-        if not self._mic_config:
-            return ROBOT_MIC_SAMPLE_RATE
-        rate = int(self._mic_config.get("sample_rate", 0))
-        return rate if rate > 0 else ROBOT_MIC_SAMPLE_RATE
-
-    def _on_message(self, message: dict) -> None:
-        """Handle incoming audio message from robot."""
-        if not self._recording:
-            return
-
-        data = message.get("data", [])
-        if data:
-            with self._lock:
-                self._buffer.extend(data)
+        if self._sample_rate is None:
+            rate = int((self.get_mic_configuration(timeout=2.0) or {}).get("sample_rate", 0))
+            self._sample_rate = rate if rate > 0 else ROBOT_MIC_SAMPLE_RATE
+        return self._sample_rate
 
     def record(
         self,
@@ -820,283 +902,88 @@ class RobotAudioRecorder:
         sample_rate: Optional[int] = None,
     ) -> np.ndarray:
         """
-        Record audio from robot for a specified duration.
+        Record from the robot for a fixed time.
+
+        The time counts from the first sound data, so nothing is missing at
+        the start.
 
         Args:
-            duration: Recording duration in seconds.
-            sample_rate: Rate to return the audio at. None (the default) means
-                the microphone's own rate -- see :attr:`sample_rate` -- and no
-                resampling. Pass a value to resample the result.
+            duration: Seconds to record.
+            sample_rate: Rate to return the audio at; None = the microphone's
+                own rate, see :attr:`sample_rate`.
 
         Returns:
-            Audio data as numpy array of int16 samples, at ``sample_rate`` if
-            one was given, otherwise at :attr:`sample_rate`.
+            The recording as int16 samples.
+
+        Raises:
+            RuntimeError: if the robot is not connected or sends no sound.
         """
-        if not self._client.is_connected:
-            raise RuntimeError("Cannot record from robot: not connected")
-
-        with self._lock:
-            self._buffer.clear()
-
-        self._recording = True
-
-        # Start subscription if not active
-        if not self._subscription_active:
-            self._topic.subscribe(self._on_message)
-            self._subscription_active = True
-
-        # Wait for specified duration
-        time.sleep(duration)
-
-        self._recording = False
-
-        with self._lock:
-            audio = np.array(self._buffer, dtype=np.int16)
-            self._buffer.clear()
-
-        mic_rate = self.sample_rate
-        if sample_rate is not None and sample_rate != mic_rate and len(audio):
-            audio = resample_audio(audio, mic_rate, sample_rate)
-
-        return audio
+        rate = self.sample_rate
+        wanted = round(duration * rate)
+        self.start_recording()
+        try:
+            if not self._buffer.wait_for(1, self.START_TIMEOUT):
+                raise RuntimeError(
+                    "the robot sends no sound. Is its microphone plugged in, and does "
+                    "its audio program (ros_audio_io) run?")
+            if not self._buffer.wait_for(wanted, duration + self.START_TIMEOUT):
+                logger.warning(
+                    "The robot sent only %.1f of %.1f s of sound; the connection may "
+                    "be too slow.", len(self._buffer) / rate, duration)
+        finally:
+            audio = self.stop()
+        audio = audio[:wanted]
+        return audio if sample_rate is None else resample_audio(audio, rate, sample_rate)
 
     def start_recording(self) -> None:
         """
-        Start continuous recording from robot.
+        Start recording; :meth:`stop` ends it.
 
-        Use get_audio() to retrieve buffered audio and stop() to end.
+        Raises:
+            RuntimeError: if the robot is not connected.
         """
-        if not self._client.is_connected:
-            raise RuntimeError("Cannot record from robot: not connected")
-
-        with self._lock:
-            self._buffer.clear()
-
-        self._recording = True
-
-        if not self._subscription_active:
-            self._topic.subscribe(self._on_message)
-            self._subscription_active = True
+        if not self._ros.is_connected:
+            raise RuntimeError("cannot record from the robot: not connected")
+        self.close()
+        self._buffer = buffer = _SampleBuffer()
+        self._subscription = self._ros.subscribe(
+            self.TOPIC_NAME, self.TOPIC_TYPE,
+            lambda message: buffer.append(message.get("data", [])), queue_size=1024)
 
     def stop(self) -> np.ndarray:
-        """
-        Stop recording and return captured audio.
-
-        Returns:
-            Audio data as numpy array of int16 samples.
-        """
-        self._recording = False
-
-        with self._lock:
-            audio = np.array(self._buffer, dtype=np.int16)
-            self._buffer.clear()
-
+        """Stop recording and return the recording as int16 samples."""
+        self.close()
+        audio = self._buffer.get()
+        self._buffer.clear()
         return audio
 
     def get_audio(self) -> np.ndarray:
-        """
-        Get currently buffered audio without stopping.
-
-        Returns:
-            Audio data as numpy array of int16 samples.
-        """
-        with self._lock:
-            return np.array(self._buffer, dtype=np.int16)
+        """What has been recorded so far; the recording goes on."""
+        return self._buffer.get()
 
     def clear_buffer(self) -> None:
-        """Clear the audio buffer."""
-        with self._lock:
-            self._buffer.clear()
+        """Forget what has been recorded so far."""
+        self._buffer.clear()
 
     def is_recording(self) -> bool:
-        """Check if currently recording."""
-        return self._recording
+        """Whether a recording is running."""
+        return self._subscription is not None
 
     def close(self) -> None:
-        """Unsubscribe and clean up."""
-        self._recording = False
-        if self._subscription_active:
-            try:
-                self._topic.unsubscribe()
-            except Exception:
-                pass
-            self._subscription_active = False
-
-
-# ==================== PIPER TTS ====================
-
-
-class PiperTTS:
-    """
-    Text-to-speech synthesis using Piper.
-
-    Uses the Thorsten German voice by default. Voice models are automatically
-    downloaded on first use.
-
-    Piper is a fast, local neural TTS system that works well on
-    resource-constrained devices like Raspberry Pi.
-    """
-
-    def __init__(self, voice: str = DEFAULT_PIPER_VOICE):
-        """
-        Initialize Piper TTS.
-
-        Args:
-            voice: Piper voice model name (default: German Thorsten).
-        """
-        self._voice = voice
-        self._piper = None
-        self._model_path = None
-        self._initialized = False
-
-    def _ensure_initialized(self) -> bool:
-        """Ensure Piper is initialized and model is downloaded."""
-        if self._initialized:
-            return True
-
-        try:
-            from piper import PiperVoice
-        except ImportError:
-            raise ImportError(
-                "piper-tts is required for text-to-speech. Install the audio extra:\n"
-                f"{_AUDIO_EXTRA}"
-            )
-
-        # Ensure model directory exists
-        PIPER_MODEL_DIR.mkdir(parents=True, exist_ok=True)
-
-        # Download model if needed
-        model_path = self._download_model_if_needed()
-        if model_path is None:
-            return False
-
-        # Load the model
-        try:
-            self._piper = PiperVoice.load(str(model_path))
-            self._model_path = model_path
-            self._initialized = True
-            logger.info(f"Piper TTS initialized with voice: {self._voice}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to load Piper model: {e}")
-            return False
-
-    def _download_model_if_needed(self) -> Optional[Path]:
-        """Download Piper voice model if not already cached."""
-        model_file = PIPER_MODEL_DIR / f"{self._voice}.onnx"
-        config_file = PIPER_MODEL_DIR / f"{self._voice}.onnx.json"
-
-        if model_file.exists() and config_file.exists():
-            return model_file
-
-        logger.info(f"Downloading Piper voice model: {self._voice}")
-
-        try:
-            import urllib.request
-
-            # Piper model URLs (from official releases)
-            base_url = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
-
-            # Map voice name to path
-            # URL structure: {lang_prefix}/{locale}/{speaker}/{quality}/
-            # e.g., de/de_DE/thorsten/high/ for voice de_DE-thorsten-high
-            voice_parts = self._voice.split("-")
-            if len(voice_parts) >= 3:
-                locale = voice_parts[0]  # e.g., "de_DE"
-                name = voice_parts[1]  # e.g., "thorsten"
-                quality = voice_parts[2]  # e.g., "high"
-                # Extract language prefix from locale (e.g., "de" from "de_DE")
-                lang_prefix = locale.split("_")[0]
-                voice_path = f"{lang_prefix}/{locale}/{name}/{quality}"
-            else:
-                voice_path = self._voice
-
-            model_url = f"{base_url}/{voice_path}/{self._voice}.onnx"
-            config_url = f"{base_url}/{voice_path}/{self._voice}.onnx.json"
-
-            # Download model
-            logger.info(f"Downloading: {model_url}")
-            urllib.request.urlretrieve(model_url, model_file)
-
-            # Download config
-            logger.info(f"Downloading: {config_url}")
-            urllib.request.urlretrieve(config_url, config_file)
-
-            logger.info(f"Voice model downloaded to: {PIPER_MODEL_DIR}")
-            return model_file
-
-        except Exception as e:
-            logger.error(f"Failed to download Piper model: {e}")
-            # Clean up partial downloads
-            if model_file.exists():
-                model_file.unlink()
-            if config_file.exists():
-                config_file.unlink()
-            return None
-
-    def synthesize(
-        self,
-        text: str,
-        sample_rate: int = DEFAULT_SAMPLE_RATE,
-    ) -> np.ndarray:
-        """
-        Synthesize speech from text.
-
-        Args:
-            text: Text to synthesize.
-            sample_rate: Target sample rate (resampling done if needed).
-
-        Returns:
-            Audio data as numpy array of int16 samples.
-
-        Raises:
-            ImportError: If piper-tts is not installed.
-            RuntimeError: If synthesis fails.
-        """
-        if not self._ensure_initialized():
-            raise RuntimeError("Failed to initialize Piper TTS")
-
-        try:
-            # Synthesize to WAV in memory using Piper's synthesize_wav
-            wav_buffer = io.BytesIO()
-            with wave.open(wav_buffer, "wb") as wav_file:
-                self._piper.synthesize_wav(text, wav_file)
-
-            # Read back the audio data
-            wav_buffer.seek(0)
-            with wave.open(wav_buffer, "rb") as wav_file:
-                frames = wav_file.readframes(wav_file.getnframes())
-                audio_data = np.frombuffer(frames, dtype=np.int16)
-                native_rate = wav_file.getframerate()
-
-            # Resample if needed
-            if native_rate != sample_rate:
-                duration = len(audio_data) / native_rate
-                new_length = int(duration * sample_rate)
-                indices = np.linspace(0, len(audio_data) - 1, new_length)
-                audio_data = np.interp(indices, np.arange(len(audio_data)), audio_data).astype(np.int16)
-
-            return audio_data
-
-        except Exception as e:
-            raise RuntimeError(f"TTS synthesis failed: {e}") from e
-
-    @property
-    def voice(self) -> str:
-        """Get the current voice model name."""
-        return self._voice
-
-
-# ==================== AUDIO STREAM RECEIVER ====================
+        """End the robot's audio stream, keeping what was recorded."""
+        subscription, self._subscription = self._subscription, None
+        if subscription is not None:
+            subscription.unsubscribe()
 
 
 class AudioStreamReceiver:
     """
-    Receives and buffers audio from robot's microphone.
+    Collects audio from the robot's microphone.
 
-    Designed to work with robot.subscribe_audio_stream() callback.
+    Pass its :meth:`on_audio` to ``robot.subscribe_audio_stream()``. For a
+    recording of known length, ``robot.record_audio()`` is simpler.
 
-    Example:
+    Examples:
         >>> receiver = AudioStreamReceiver()
         >>> sub = robot.subscribe_audio_stream(receiver.on_audio)
         >>> time.sleep(10)
@@ -1115,12 +1002,12 @@ class AudioStreamReceiver:
 
         Args:
             sample_rate: Expected sample rate in Hz.
-            max_buffer_seconds: Maximum audio to buffer (default: 5 minutes).
+            max_buffer_seconds: Maximum audio to buffer (default: 5 minutes);
+                after that the oldest is dropped.
         """
         self.sample_rate = sample_rate
         self.max_samples = int(max_buffer_seconds * sample_rate)
-        self._buffer: List[int] = []
-        self._lock = threading.Lock()
+        self._buffer = _SampleBuffer(self.max_samples)
 
     def on_audio(self, samples: Union[List[int], np.ndarray]) -> None:
         """
@@ -1131,42 +1018,29 @@ class AudioStreamReceiver:
         Args:
             samples: Audio samples (int16).
         """
-        if isinstance(samples, np.ndarray):
-            samples = samples.tolist()
-
-        with self._lock:
-            self._buffer.extend(samples)
-            # Trim if exceeds max buffer
-            if len(self._buffer) > self.max_samples:
-                excess = len(self._buffer) - self.max_samples
-                self._buffer = self._buffer[excess:]
+        self._buffer.append(samples)
 
     def get_audio(self) -> np.ndarray:
         """Get buffered audio as numpy array of int16."""
-        with self._lock:
-            return np.array(self._buffer, dtype=np.int16)
+        return self._buffer.get()
 
     def get_audio_float(self) -> np.ndarray:
         """Get buffered audio as normalized float32 in range [-1, 1]."""
-        audio = self.get_audio()
-        return audio.astype(np.float32) / 32768.0
+        return self.get_audio().astype(np.float32) / 32768.0
 
     def clear(self) -> None:
         """Clear the audio buffer."""
-        with self._lock:
-            self._buffer.clear()
+        self._buffer.clear()
 
     @property
     def duration(self) -> float:
         """Get duration of buffered audio in seconds."""
-        with self._lock:
-            return len(self._buffer) / self.sample_rate
+        return len(self._buffer) / self.sample_rate
 
     @property
     def sample_count(self) -> int:
         """Get number of samples in buffer."""
-        with self._lock:
-            return len(self._buffer)
+        return len(self._buffer)
 
     def save_wav(self, filepath: Union[str, Path]) -> None:
         """
@@ -1175,93 +1049,119 @@ class AudioStreamReceiver:
         Args:
             filepath: Output file path.
         """
-        audio = self.get_audio()
-        with wave.open(str(filepath), "wb") as wav_file:
-            wav_file.setnchannels(DEFAULT_CHANNELS)
-            wav_file.setsampwidth(DEFAULT_SAMPLE_WIDTH)
-            wav_file.setframerate(self.sample_rate)
-            wav_file.writeframes(audio.tobytes())
+        save_audio_file(filepath, self.get_audio(), self.sample_rate)
 
 
-# ==================== UTILITY FUNCTIONS ====================
+# ==================== PIPER TTS ====================
 
 
-def load_audio_file(filepath: Union[str, Path]) -> Tuple[np.ndarray, int]:
+class PiperTTS:
     """
-    Load audio from a WAV file.
+    Text-to-speech on this computer, with Piper.
 
-    Args:
-        filepath: Path to WAV file.
+    The voice (German "Thorsten" by default) is downloaded on first use, about
+    110 MB, and kept in ``~/.cache/pib3/piper_models``.
 
-    Returns:
-        Tuple of (audio_data as int16 numpy array, sample_rate).
+    Examples:
+        >>> tts = PiperTTS("en_US-lessac-medium")
+        >>> audio = tts.synthesize("Hello!", sample_rate=tts.sample_rate)
     """
-    with wave.open(str(filepath), "rb") as wav_file:
-        sample_rate = wav_file.getframerate()
-        n_channels = wav_file.getnchannels()
-        sample_width = wav_file.getsampwidth()
-        frames = wav_file.readframes(wav_file.getnframes())
 
-        # Convert to numpy
-        if sample_width == 1:
-            audio = np.frombuffer(frames, dtype=np.uint8).astype(np.int16) * 256 - 32768
-        elif sample_width == 2:
-            audio = np.frombuffer(frames, dtype=np.int16)
-        elif sample_width == 4:
-            audio = (np.frombuffer(frames, dtype=np.int32) / 65536).astype(np.int16)
-        else:
-            raise ValueError(f"Unsupported sample width: {sample_width}")
+    def __init__(self, voice: str = DEFAULT_PIPER_VOICE):
+        """
+        Args:
+            voice: Name of a voice from
+                https://huggingface.co/rhasspy/piper-voices, such as
+                ``"en_US-lessac-medium"``.
+        """
+        self._voice = voice
+        self._piper: Any = None
+        self._lock = threading.RLock()
 
-        # Convert stereo to mono if needed
-        if n_channels == 2:
-            audio = audio.reshape(-1, 2).mean(axis=1).astype(np.int16)
-        elif n_channels > 2:
-            audio = audio.reshape(-1, n_channels)[:, 0]  # Take first channel
+    @property
+    def voice(self) -> str:
+        """Name of the voice."""
+        return self._voice
 
-        return audio, sample_rate
+    @property
+    def sample_rate(self) -> int:
+        """The voice's own sample rate in Hz. Loads the voice."""
+        return int(self._load().config.sample_rate)
 
+    def _load(self) -> Any:
+        """The Piper voice; downloads it on first use."""
+        with self._lock:
+            if self._piper is None:
+                try:
+                    try:
+                        from piper_tts import PiperVoice
+                    except ModuleNotFoundError:      # its name in older releases
+                        from piper import PiperVoice
+                except ImportError as exc:
+                    raise ImportError(
+                        "piper-tts is required for text-to-speech on this computer. "
+                        f"Install the audio extra:\n{_AUDIO_EXTRA}"
+                    ) from exc
+                self._piper = PiperVoice.load(str(self._model_file()))
+            return self._piper
 
-def save_audio_file(
-    filepath: Union[str, Path],
-    audio: np.ndarray,
-    sample_rate: int = DEFAULT_SAMPLE_RATE,
-) -> None:
-    """
-    Save audio to a WAV file.
+    def _model_file(self) -> Path:
+        """The voice's model file; downloads it with its settings if missing."""
+        model = PIPER_MODEL_DIR / f"{self._voice}.onnx"
+        settings = PIPER_MODEL_DIR / f"{self._voice}.onnx.json"
+        if model.exists() and settings.exists():
+            return model
 
-    Args:
-        filepath: Output file path.
-        audio: Audio data as numpy array (int16).
-        sample_rate: Sample rate in Hz.
-    """
-    audio_int16 = audio.astype(np.int16)
-    with wave.open(str(filepath), "wb") as wav_file:
-        wav_file.setnchannels(DEFAULT_CHANNELS)
-        wav_file.setsampwidth(DEFAULT_SAMPLE_WIDTH)
-        wav_file.setframerate(sample_rate)
-        wav_file.writeframes(audio_int16.tobytes())
+        # "de_DE-thorsten-high" is at de/de_DE/thorsten/high/de_DE-thorsten-high.onnx
+        try:
+            locale, speaker, quality = self._voice.split("-")
+        except ValueError:
+            raise ValueError(
+                f"{self._voice!r} is not the name of a Piper voice, which looks like "
+                f'"de_DE-thorsten-high". See https://huggingface.co/rhasspy/piper-voices.'
+            ) from None
+        folder = f"{_PIPER_VOICES_URL}/{locale.split('_')[0]}/{locale}/{speaker}/{quality}"
+        logger.warning(
+            "Downloading the voice %s (once, up to 110 MB); this can take a minute.",
+            self._voice)
+        # The small settings file first: a wrong name fails at once.
+        for target in (settings, model):
+            try:
+                download(f"{folder}/{target.name}", target)
+            except (OSError, ValueError) as exc:
+                missing = isinstance(exc, urllib.error.HTTPError) and exc.code == 404
+                raise RuntimeError(
+                    f"Cannot download the Piper voice {self._voice!r}: "
+                    f"{'there is no such voice' if missing else exc}.") from exc
+        return model
 
+    def synthesize(
+        self,
+        text: str,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+    ) -> np.ndarray:
+        """
+        Turn text into speech.
 
-def resample_audio(
-    audio: np.ndarray,
-    orig_rate: int,
-    target_rate: int = DEFAULT_SAMPLE_RATE,
-) -> np.ndarray:
-    """
-    Resample audio to target sample rate.
+        Args:
+            text: Text to say.
+            sample_rate: Sample rate of the result in Hz. ``tts.sample_rate``
+                keeps the voice's full quality.
 
-    Args:
-        audio: Audio data as int16 numpy array.
-        orig_rate: Original sample rate.
-        target_rate: Target sample rate.
+        Returns:
+            The speech as int16 samples.
 
-    Returns:
-        Resampled audio as int16 numpy array.
-    """
-    if orig_rate == target_rate:
-        return audio
-
-    duration = len(audio) / orig_rate
-    new_length = int(duration * target_rate)
-    indices = np.linspace(0, len(audio) - 1, new_length)
-    return np.interp(indices, np.arange(len(audio)), audio).astype(np.int16)
+        Raises:
+            ImportError: If piper-tts is not installed.
+            RuntimeError: If the voice cannot be downloaded.
+        """
+        if not text.strip():
+            return np.zeros(0, dtype=np.int16)
+        with self._lock:
+            voice = self._load()
+            wav = io.BytesIO()
+            with wave.open(wav, "wb") as wav_file:
+                voice.synthesize_wav(text, wav_file)
+        wav.seek(0)
+        audio, native_rate = load_audio_file(wav)
+        return resample_audio(audio, native_rate, sample_rate)

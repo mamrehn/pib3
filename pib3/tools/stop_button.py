@@ -22,6 +22,7 @@ import queue
 import signal
 import sys
 import threading
+from typing import Optional
 
 RED = "#c62828"
 RED_ACTIVE = "#e53935"
@@ -173,7 +174,7 @@ def main(argv=None) -> int:
 
     # Tk may only be touched from this thread, so the reader thread hands
     # lines over through a queue that the Tk loop polls.
-    inbox = queue.Queue()
+    inbox: "queue.Queue[Optional[str]]" = queue.Queue()
 
     def read_parent():
         for line in sys.stdin:

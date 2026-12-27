@@ -56,6 +56,7 @@ dependencies = [
     # opencv-python. With headless here, whichever pip installs last wins and
     # cv2.imshow() may stop working. Headless servers can swap it manually.
     "opencv-python>=4.5.0",
+    "scipy>=1.10.0",  # resampling of recorded sound; roboticstoolbox needs it anyway
     "roslibpy>=1.4.0",  # Includes websocket support via autobahn/twisted
     "tinkerforge>=2.1.0",  # Low-latency direct motor control via servo bricklets
     "pynput>=1.8.0",  # Keyboard listener for emergency stop key -- keep required
@@ -67,7 +68,7 @@ dependencies = [
 # Linux: install PortAudio first: sudo apt-get install libportaudio2 portaudio19-dev
 audio = [
     "sounddevice>=0.5.5",  # 0.5.5 fixes callback exception on Python 3.13
-    "piper-tts>=1.2.0",
+    "piper-tts>=1.3.0",  # the first release with the current API and wheels for every platform
 ]
 
 # Simulated AI perception: run OAK-D-equivalent models on Webots RGB frames
@@ -89,6 +90,8 @@ dev = [
 ]
 
 [project.scripts]
+# What is wrong with this robot? Moves nothing.
+pib3-diagnose = "pib3.tools.diagnose:main"
 # Teacher's emergency stop: freeze one or more robots from any laptop.
 pib3-estop = "pib3.tools.estop:main"
 

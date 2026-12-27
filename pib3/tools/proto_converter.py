@@ -113,7 +113,7 @@ def tokenize(text):
 
 def parse_proto(tokens):
     """Parse proto file tokens into a Robot node tree."""
-    defs = {}
+    defs: dict = {}
     idx = 0
 
     def parse_value():
@@ -458,7 +458,7 @@ def convert_proto_to_urdf(
     Raises:
         FileNotFoundError: If proto_path doesn't exist.
 
-    Example:
+    Examples:
         >>> from pib3.tools import convert_proto_to_urdf
         >>> urdf = convert_proto_to_urdf(
         ...     "pibsim_webots/protos/pib.proto",

@@ -25,6 +25,8 @@ from typing import Dict, List, Optional
 
 import yaml
 
+from ..config import default_host
+
 
 # Joint groups for convenient selection
 JOINT_GROUPS = {
@@ -390,8 +392,8 @@ Examples:
 
     parser.add_argument(
         "--host",
-        default="172.26.34.149",
-        help="Robot IP address (default: 172.26.34.149)",
+        default=default_host(),
+        help="Robot IP address (default: PIB3_HOST, here %(default)s)",
     )
     parser.add_argument(
         "--port",

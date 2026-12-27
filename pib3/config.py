@@ -1,7 +1,20 @@
 """Configuration dataclasses for pib3 package."""
 
+import os
 from dataclasses import dataclass, field
-from typing import Dict, Literal, Optional
+from typing import Dict, Literal, Optional, Sequence, Union
+
+#: The robot's address if neither the program nor ``PIB3_HOST`` names one.
+DEFAULT_HOST = "172.26.34.149"
+
+
+def default_host() -> str:
+    """The robot's address for programs that do not name one.
+
+    That is the environment variable ``PIB3_HOST``, so that the same script
+    runs with every robot, or else :data:`DEFAULT_HOST`.
+    """
+    return os.environ.get("PIB3_HOST", "").strip() or DEFAULT_HOST
 
 
 @dataclass
@@ -102,8 +115,8 @@ class LowLatencyConfig:
     Bypasses ROS/rosbridge for motor commands, sending directly to
     Tinkerforge servo bricklets for reduced latency (~5-20ms vs ~100-200ms).
 
-    This is the default motor control mode. Servo bricklets are
-    auto-discovered on connect. Use ``motor_control="ros"`` in the
+    This is the default motor control mode. The robot's own motor table says
+    which servo hangs on which bricklet. Use ``motor_mode="ros"`` in the
     Robot constructor to use ROS-based motor control instead.
 
     Attributes:
@@ -115,7 +128,8 @@ class LowLatencyConfig:
         sync_to_ros: If True, update local position cache after setting.
             This ensures get_joint() returns correct values after low-latency sets.
             Note: Does NOT publish to ROS topics (that would cause double commands).
-        command_timeout: Timeout for direct motor commands in seconds.
+        command_timeout: How long to wait for a servo bricklet's answer, in
+            seconds. Commands themselves need no answer.
         use_robot_motor_config: Read the robot's own motor table from pib-api
             (``http://<host>:<api_port>/motor``) on connect. It gives the exact
             bricklet UID and pin of every motor, plus the ``invert`` flags and
@@ -129,7 +143,7 @@ class LowLatencyConfig:
     tinkerforge_port: int = 4223
     motor_mapping: Optional[Dict[str, tuple]] = None
     sync_to_ros: bool = True  # Default to True - keeps local cache updated
-    command_timeout: float = 0.5
+    command_timeout: float = 1.0
     use_robot_motor_config: bool = True
     api_port: int = 5000
 
@@ -138,15 +152,27 @@ class LowLatencyConfig:
 class RobotConfig:
     """Configuration for real robot connection.
 
+    Use it with ``Robot.from_config(config)``.
+
     Attributes:
-        host: Robot IP address.
+        host: Address of the robot. Default: the environment variable
+            ``PIB3_HOST``, or 172.26.34.149 if that is not set.
         port: Rosbridge websocket port.
         timeout: Connection timeout in seconds.
         low_latency: Advanced Tinkerforge motor control settings.
             Motor commands use Tinkerforge by default (enabled=True).
             Set enabled=False to use ROS for motor control instead.
+        estop_keys: Keys that trigger the emergency stop: True (Space, Esc,
+            Numpad-0, Pause), False, or a list of key names.
+        stop_button: Whether to show the on-screen STOP button: True, False,
+            or "auto" (only if the keys cannot work on this computer).
+        ai_owner: Name under which this program starts AI models on the
+            robot. None: a name made from this computer and program.
     """
-    host: str = "172.26.34.149"
+    host: str = field(default_factory=default_host)
     port: int = 9090
     timeout: float = 5.0
     low_latency: LowLatencyConfig = field(default_factory=LowLatencyConfig)
+    estop_keys: Union[bool, str, Sequence[str]] = True
+    stop_button: Union[bool, str] = True
+    ai_owner: Optional[str] = None

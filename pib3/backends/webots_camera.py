@@ -28,11 +28,11 @@ Two sources of "AI" are available in simulation, chosen with
 
 import logging
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 
-from ..types import resolve_model_name
+from ..types import AIModel, resolve_model_name
 from .hints import hint
 from .detection_messages import make_detection, make_detection_array
 from .camera import (
@@ -43,6 +43,9 @@ from .camera import (
     HandLandmarks,
     PoseKeypoints,
 )
+
+if TYPE_CHECKING:
+    from .webots import WebotsBackend
 
 logger = logging.getLogger(__name__)
 
@@ -78,9 +81,9 @@ class WebotsCameraSubsystem:
 
     Accessed via ``robot.camera`` on :class:`~pib3.backends.WebotsBackend`.
 
-    Example:
-        >>> with pib3.Webots() as robot:
-        ...     frame = robot.camera.get_frame()
+    Examples:
+        >>> with pib3.Webots() as sim:
+        ...     frame = sim.camera.get_frame(new=True)
         ...     img = frame.to_numpy()          # BGR, ready for OpenCV
     """
 
@@ -92,19 +95,20 @@ class WebotsCameraSubsystem:
     #: polling a few getters per step never trips it.
     STUCK_READ_LIMIT = 25
 
-    def __init__(self, backend: "Any") -> None:
+    def __init__(self, backend: "WebotsBackend") -> None:
         self._backend = backend
-        self._device = None
+        self._device: Any = None
         self._frame_id = 0
         self._cached_frame: Optional[CameraFrame] = None
         self._cached_time: float = -1.0
-        self._display = None          # Webots Display, set by show_on_display()
+        self._last_id = 0             # of the frame get_frame() returned last
+        self._display: Any = None     # Webots Display, set by show_on_display()
         self._reads_without_step = 0
 
     # --- device lifecycle ---------------------------------------------
 
     @property
-    def device(self):
+    def device(self) -> Any:
         """The underlying Webots ``Camera`` device, or None if absent."""
         return self._device
 
@@ -117,8 +121,9 @@ class WebotsCameraSubsystem:
         """Look up and enable the camera device once."""
         if self._device is not None:
             return True
-        robot = getattr(self._backend, "_robot", None)
+        robot = self._backend._robot
         if robot is None:
+            self._backend._ensure_connected("sim.camera")
             return False
         device = robot.getDevice(self.DEVICE_NAME)
         if device is None:
@@ -150,14 +155,13 @@ class WebotsCameraSubsystem:
 
     # --- frames --------------------------------------------------------
 
-    def get_frame(self, timeout: float = 5.0) -> Optional[CameraFrame]:
+    def get_frame(self, timeout: float = 5.0, new: bool = False) -> Optional[CameraFrame]:
         """
         Get the current simulated camera frame.
 
         Unlike the real backend there is no buffer and no waiting: Webots
         renders synchronously, so this always returns the image belonging to
-        the current simulation step. ``timeout`` is accepted for API
-        compatibility and ignored.
+        the current simulation step.
 
         The frame is cached per simulation step, so calling this repeatedly
         without a :meth:`~pib3.backends.WebotsBackend.step` returns the same
@@ -165,10 +169,52 @@ class WebotsCameraSubsystem:
         also lets ``ai`` skip re-running inference on an image it has already
         seen.
 
+        Args:
+            timeout: Simulated seconds to wait with ``new=True``; otherwise
+                nothing waits.
+            new: Let the simulation run until there is an image this method
+                has not returned yet.
+
         Returns:
             A :class:`CameraFrame` carrying a decoded BGR array, or None if
-            the robot has no camera.
+            the robot has no camera or has not rendered an image yet.
         """
+        frame = self._current_frame()
+        if new:
+            steps = max(1, round(timeout * 1000.0 / (self._backend._timestep or 32)))
+            while (frame is None or frame.frame_id <= self._last_id) and steps > 0:
+                if not self._ensure_enabled() or not self._backend.step():
+                    return None
+                frame = self._current_frame()
+                steps -= 1
+        if frame is not None:
+            self._last_id = frame.frame_id
+        return frame
+
+    def frames(self, timeout: float = 5.0) -> Iterator[CameraFrame]:
+        """
+        Every new image, for a ``for`` loop. Works in Webots and on the robot.
+
+        Each round lets the simulation run on to the next image, so the loop
+        needs no ``sim.step()``. It ends when Webots ends the program.
+
+        Args:
+            timeout: Longest wait for the next image in (simulated) seconds.
+                If none comes, the loop ends.
+
+        Examples:
+            >>> for frame in sim.camera.frames():
+            ...     for det in sim.ai.get_detections(latest_only=True):
+            ...         sim.set_joint(Joint.TURN_HEAD, ..., async_=True)
+        """
+        while True:
+            frame = self.get_frame(timeout=timeout, new=True)
+            if frame is None:
+                return
+            yield frame
+
+    def _current_frame(self) -> Optional[CameraFrame]:
+        """The image of this simulation step, copied from Webots once."""
         if not self._ensure_enabled():
             return None
 
@@ -286,11 +332,11 @@ class WebotsCameraSubsystem:
         return True
 
     @property
-    def display(self):
+    def display(self) -> Any:
         """The attached Webots ``Display``, or None if never attached."""
         return self._display
 
-    def draw_detections(self, detections, color: int = 0xFFFF00) -> None:
+    def draw_detections(self, detections: Iterable[Detection], color: int = 0xFFFF00) -> None:
         """
         Draw detection boxes and labels onto the attached display.
 
@@ -350,13 +396,13 @@ class WebotsAISubsystem:
     model. Run a real network with :meth:`set_model` or :meth:`start_model`;
     several can run together, each infers on every rendered frame.
 
-    Example:
+    Examples:
         >>> with pib3.Webots() as robot:
         ...     for det in robot.ai.get_detections(latest_only=True):
         ...         print(det.label, det.confidence, det.bbox.center)
     """
 
-    def __init__(self, backend: "Any") -> None:
+    def __init__(self, backend: "WebotsBackend") -> None:
         self._backend = backend
         # Started models: id -> SimInference (None for ground-truth recognition).
         self._runners: Dict[str, Optional[Any]] = {}
@@ -407,7 +453,7 @@ class WebotsAISubsystem:
             for name, task in tasks.items()
         ]
 
-    def start_model(self, model: "Union[str, Any]", timeout: float = 5.0) -> bool:
+    def start_model(self, model: Union[AIModel, str], timeout: float = 5.0) -> bool:
         """
         Start a model without stopping the others, and make it the current one.
 
@@ -477,7 +523,7 @@ class WebotsAISubsystem:
             self._current_model = next(reversed(self._runners), None)
 
     def stop_model(
-        self, model: "Union[str, Any, None]" = None, timeout: float = 5.0
+        self, model: Union[AIModel, str, None] = None, timeout: float = 5.0
     ) -> bool:
         """Stop a model (the current one by default). Always succeeds."""
         name = resolve_model_name(model, stacklevel=2) if model else self._current_model
@@ -485,7 +531,7 @@ class WebotsAISubsystem:
             self._remove(name)
         return True
 
-    def set_model(self, model: "Union[str, Any]", timeout: float = 5.0) -> bool:
+    def set_model(self, model: Union[AIModel, str], timeout: float = 5.0) -> bool:
         """
         Run this model and none of the others.
 
@@ -556,8 +602,6 @@ class WebotsAISubsystem:
             else:
                 if image is None:
                     image = frame.to_numpy()
-                    if image is None:
-                        return
                 height, width = image.shape[:2]
                 detections = runner.infer(image)
             latency_ms = (time.perf_counter() - started) * 1000.0
@@ -602,7 +646,7 @@ class WebotsAISubsystem:
             ))
         return detections
 
-    def _receiver(self, model: "Union[str, Any, None]") -> AIDetectionReceiver:
+    def _receiver(self, model: Union[AIModel, str, None]) -> AIDetectionReceiver:
         name = resolve_model_name(model, stacklevel=3) if model else self._current_model
         if name is None or name not in self._receivers:
             raise RuntimeError(
@@ -611,38 +655,11 @@ class WebotsAISubsystem:
             )
         return self._receivers[name]
 
-    def _check_stale_buffer(
-        self, receiver: AIDetectionReceiver, latest_only: bool, what: str
-    ) -> None:
-        """Point out a multi-frame read that the caller almost certainly
-        did not intend.
-
-        Reading without ``latest_only`` returns every buffered frame, so the
-        same physical object appears once per frame. Counting them counts it
-        many times over, and a loop that takes the first match keeps acting on
-        the OLDEST frame — which never moves. Both look like "my code does
-        nothing" rather than like a bug in the read.
-        """
-        if latest_only:
-            return
-        buffered = receiver.result_count
-        if buffered > 1:
-            hint(
-                "stale-buffer",
-                f"{what}() just returned results from {buffered} different "
-                "frames, not just the current one.\n"
-                "  In a loop this means: the same object is counted once per "
-                "frame, and the FIRST result is the oldest — it never moves.\n"
-                f"  Fix:  sim.ai.{what}(latest_only=True)\n"
-                "  Leave it off only when you deliberately want every frame "
-                "since the last call.",
-            )
-
     def get_detections(
         self,
         timeout: float = 5.0,
         latest_only: bool = False,
-        model: "Union[str, Any, None]" = None,
+        model: Union[AIModel, str, None] = None,
     ) -> List[Detection]:
         """
         Objects visible to the simulated camera.
@@ -656,14 +673,14 @@ class WebotsAISubsystem:
         """
         receiver = self._receiver(model)
         self._infer_started_models()
-        self._check_stale_buffer(receiver, latest_only, "get_detections")
+        receiver.warn_about_old_frames(latest_only, "sim.ai.get_detections")
         return receiver.get_detections(timeout=0.0, latest_only=latest_only)
 
     def get_hand_landmarks(
         self,
         timeout: float = 5.0,
         latest_only: bool = False,
-        model: "Union[str, Any, None]" = None,
+        model: Union[AIModel, str, None] = None,
     ) -> List[HandLandmarks]:
         """
         Hand landmarks from the simulated camera — 21 points with finger angles.
@@ -677,14 +694,14 @@ class WebotsAISubsystem:
         """
         receiver = self._receiver(model)
         self._infer_started_models()
-        self._check_stale_buffer(receiver, latest_only, "get_hand_landmarks")
+        receiver.warn_about_old_frames(latest_only, "sim.ai.get_hand_landmarks")
         return receiver.get_hand_landmarks(timeout=0.0, latest_only=latest_only)
 
     def get_poses(
         self,
         timeout: float = 5.0,
         latest_only: bool = False,
-        model: "Union[str, Any, None]" = None,
+        model: Union[AIModel, str, None] = None,
     ) -> List[PoseKeypoints]:
         """
         Body poses from the simulated camera — 17 COCO keypoints.
@@ -695,7 +712,7 @@ class WebotsAISubsystem:
         """
         receiver = self._receiver(model)
         self._infer_started_models()
-        self._check_stale_buffer(receiver, latest_only, "get_poses")
+        receiver.warn_about_old_frames(latest_only, "sim.ai.get_poses")
         return receiver.get_poses(timeout=0.0, latest_only=latest_only)
 
     # --- metrics ---------------------------------------------------------

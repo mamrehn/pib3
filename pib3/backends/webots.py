@@ -3,15 +3,23 @@
 import logging
 import math
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+import time
+import weakref
+from typing import (
+    TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union,
+)
 
 import numpy as np
 
-logger = logging.getLogger(__name__)
-
-from .base import RobotBackend
-from .hints import hint
+from .._threads import wait
 from ..safety import describe_keys
+from .base import MotorNameType, RobotBackend, UnitType, _check_number
+from .hints import Report, hint
+
+if TYPE_CHECKING:
+    from .webots_camera import WebotsAISubsystem, WebotsCameraSubsystem
+
+logger = logging.getLogger(__name__)
 
 
 class _Ramp:
@@ -29,7 +37,7 @@ class _Ramp:
     __slots__ = ("target", "vel", "vmax", "past")
 
     def __init__(self, target: float, vmax: float):
-        self.target = target   # Webots-relative radians
+        self.target = target   # radians
         self.vel = 0.0         # signed rad/s the joint is allowed this step
         self.vmax = vmax       # rad/s for this move
         self.past = False      # braking through the target (it moved closer mid-motion)
@@ -86,24 +94,33 @@ FINGER_PROXIMAL_MOTORS = {
 }
 
 
+class _Shared:
+    """The robot of this program, and what all pib3 objects for it share.
+
+    Webots allows one robot object per controller. A second ``Webots()``
+    therefore moves the same motors, and must continue the same motion.
+    """
+
+    def __init__(self, robot: Any):
+        self.robot = robot
+        self.timestep = int(robot.getBasicTimeStep())
+        self.motors: Dict[str, Any] = {}
+        self.proximal_motors: Dict[str, Any] = {}
+        self.ramps: Dict[str, _Ramp] = {}
+        self.velocity_set: Dict[int, float] = {}
+        self.objects: "weakref.WeakSet[WebotsBackend]" = weakref.WeakSet()
+
 class WebotsBackend(RobotBackend):
     """
     Execute trajectories in Webots simulator.
 
     Must be instantiated from within a Webots controller script.
 
-    Webots interprets motor positions as relative to the base position at
-    simulation time zero. On connect, the backend reads each joint's initial
-    position and stores it as a per-joint offset. All position commands are
-    then converted from absolute radians to Webots-relative positions using
-    these offsets. After ``_reset_to_zero()`` the offsets become 0.0 (since
-    all joints are driven to absolute zero), so commanding 0 rad targets
-    the proto-defined zero.
-
-    When reading joint positions, the backend waits for motor readings to
-    stabilize (same value twice) to ensure accurate readings when motors
-    are in motion. Use the `timeout` parameter in get_joints() to control
-    how long to wait (default: 5.0 seconds).
+    0 rad is the zero of the proto, where the arms are raised in a V;
+    :meth:`go_home` lets them hang. When reading joint positions, the backend
+    waits until the joints rest. Use the ``timeout`` parameter in
+    ``get_joints()`` to control how long to wait (default: 5.0 seconds;
+    0 reads at once).
 
     By default the simulated motors move like the real ones: at most
     150 deg/s, speeding up with 150 deg/s^2 and braking with 150 deg/s^2 so
@@ -119,18 +136,17 @@ class WebotsBackend(RobotBackend):
     that simulates slower than real time waits longer, but never gives up
     before the joint had the time it needs.
 
-    Example:
-        # In your Webots controller file:
-        from pib3.backends import WebotsBackend
-
-        with WebotsBackend() as backend:
-            backend.run_trajectory("trajectory.json")
-
-            # Read joint positions (waits up to 5s for stabilization)
-            joints = backend.get_joints()
-
-            # Read with custom timeout
-            joints = backend.get_joints(timeout=2.0)
+    Examples:
+        >>> # The controller of the robot in Webots:
+        >>> import pib3
+        >>> from pib3 import Joint
+        >>>
+        >>> with pib3.Webots() as sim:
+        ...     sim.go_home()
+        ...     sim.set_joint(Joint.TURN_HEAD, 80.0)
+        ...     while sim.step():
+        ...         for thing in sim.ai.get_detections(latest_only=True):
+        ...             print(thing.label, thing.bbox.center)
     """
 
     #: Same motion limits as the real robot's servo bricklets
@@ -139,10 +155,9 @@ class WebotsBackend(RobotBackend):
     DEFAULT_ACCELERATION = 150.0   # deg/s^2
     DEFAULT_DECELERATION = 150.0   # deg/s^2
 
-    #: go_home() ends in the real robot's rest pose. The proto zero holds the
-    #: arms raised in a V; these angles let them hang straight beside the body
-    #: (elbow at its stretched limit). The proto zero stays 0 rad, so
-    #: set_joint() positions are unchanged.
+    #: The rest pose of go_home(): the arms hang straight beside the body, the
+    #: elbows are stretched. The proto's zero holds the arms raised in a V; it
+    #: stays the zero of set_joint().
     HOME_POSE_RAD = {
         "shoulder_vertical_left": math.pi / 2,
         "shoulder_horizontal_left": -math.pi / 2,
@@ -159,6 +174,7 @@ class WebotsBackend(RobotBackend):
     ESTOP_KEYS_DEFAULT = True
     DEFAULT_ESTOP_KEYS = ("space",)
     KEY_FOCUS_HINT = " (click into the 3D view first)"
+    CONNECT_EXAMPLE = "'with pib3.Webots() as sim:' or sim.connect()"
     #: Webots starts controllers without a terminal.
     STOP_ON_CTRL_C = False
     #: The STOP window shows that the stop is armed, as on the robot.
@@ -171,6 +187,8 @@ class WebotsBackend(RobotBackend):
     #: same key that works on the real robot.
     _WEBOTS_KEY_CODES = {"space": (32,), "enter": (4,), "kp_0": (6, 48),
                          "insert": (6,)}
+
+    _shared: Optional[_Shared] = None           # set by the first connect()
 
     def __init__(
         self,
@@ -189,9 +207,10 @@ class WebotsBackend(RobotBackend):
                 ``speed=`` honoured). False restores the proto's instant
                 motors (about 1150 deg/s, no ramp).
             estop_keys: Emergency-stop keys, armed by the first motion
-                command: True (default) = Space and Esc in the 3D view; a key
-                name or list for others; False for none (e.g. if your
-                controller reads the keyboard itself).
+                command: True (default) = Space in the 3D view (Webots does
+                not pass Esc to controllers); a key name or list for others;
+                False for none (e.g. if your controller reads the keyboard
+                itself).
             stop_button: Show the on-screen STOP button while the stop is
                 armed (default True, as on the robot); False never.
         """
@@ -212,25 +231,20 @@ class WebotsBackend(RobotBackend):
         self._velocity_set: Dict[int, float] = {}
         self._keyboard = None
         self._estop_codes: Dict[int, str] = {}
-        self._robot = None
-        self._timestep = None
+        self._robot: Any = None                   # Webots' controller.Robot
+        self._timestep: Any = None                # milliseconds
         self._motors: Dict[str, Any] = {}
         self._proximal_motors: Dict[str, Any] = {}
         # Perception subsystems (lazy, mirroring RealRobotBackend.camera/.ai)
-        self._camera_subsystem = None
-        self._ai_subsystem = None
+        self._camera_subsystem: Optional["WebotsCameraSubsystem"] = None
+        self._ai_subsystem: Optional["WebotsAISubsystem"] = None
         # How many blocking motor commands were issued (see diagnose()).
         self._blocking_calls = 0
-        # Per-joint offsets: the initial position of each joint at simulation
-        # start (base position at timepoint zero).  Webots setPosition() is
-        # relative to this base, so we subtract the offset when commanding
-        # and add it back when reading.
-        self._home_offsets: Dict[str, float] = {}
 
     # ==================== SUBSYSTEM PROPERTIES ====================
 
     @property
-    def camera(self):
+    def camera(self) -> "WebotsCameraSubsystem":
         """
         RGB camera of the simulated robot — same contract as ``robot.camera``.
 
@@ -238,8 +252,8 @@ class WebotsBackend(RobotBackend):
         ``turn_head_motor`` and ``tilt_forward_motor``. That is what makes
         visual servoing in simulation a genuinely closed loop.
 
-        Example:
-            >>> frame = sim.camera.get_frame()
+        Examples:
+            >>> frame = sim.camera.get_frame(new=True)
             >>> img = frame.to_numpy()      # BGR, ready for OpenCV
         """
         if self._camera_subsystem is None:
@@ -248,7 +262,7 @@ class WebotsBackend(RobotBackend):
         return self._camera_subsystem
 
     @property
-    def ai(self):
+    def ai(self) -> "WebotsAISubsystem":
         """
         AI perception for the simulated robot — same contract as ``robot.ai``.
 
@@ -257,7 +271,7 @@ class WebotsBackend(RobotBackend):
         the simulated frames instead; ``AIModel.HAND`` and ``AIModel.POSE_YOLO`` work the same
         way (see :mod:`pib3.backends.sim_ai`).
 
-        Example:
+        Examples:
             >>> for det in sim.ai.get_detections():
             ...     print(det.label, det.bbox.center)
         """
@@ -266,8 +280,15 @@ class WebotsBackend(RobotBackend):
             self._ai_subsystem = WebotsAISubsystem(self)
         return self._ai_subsystem
 
-    def set_joints(self, positions, unit="percent", async_=False,
-                   timeout=None, tolerance=None, speed=None) -> bool:
+    def set_joints(
+        self,
+        positions: Dict[MotorNameType, float],
+        unit: UnitType = "percent",
+        async_: bool = False,
+        timeout: Optional[float] = None,
+        tolerance: Optional[float] = None,
+        speed: Optional[float] = None,
+    ) -> bool:
         """Same as :meth:`RobotBackend.set_joints`, plus a control-loop check.
 
         ``async_=False`` steps the simulator until the joint arrives. That is
@@ -297,12 +318,7 @@ class WebotsBackend(RobotBackend):
         )
 
     def _to_backend_format(self, radians: np.ndarray) -> np.ndarray:
-        """Convert absolute radians to Webots-relative positions.
-
-        After _reset_to_zero() all offsets are 0.0, so this is an identity.
-        """
-        # For trajectory playback, offsets are per-column (per joint).
-        # After reset they are all 0 so this is effectively a no-op.
+        """Webots motors take absolute radians."""
         return radians
 
     # Excursions smaller than this are floating-point residue, not intent:
@@ -314,10 +330,8 @@ class WebotsBackend(RobotBackend):
         """``motor.setPosition``, clamped to the motor's declared limits.
 
         Webots prints a console warning for any target outside
-        ``[minPosition, maxPosition]``, however slightly. The offset
-        arithmetic here (``target - home_offset``) routinely lands a few
-        1e-10 past a limit — numerically zero, but enough to emit one warning
-        per finger on every ``go_home()``, which buries real messages.
+        ``[minPosition, maxPosition]``, however slightly. A sensor value a
+        few 1e-10 past a limit would be enough, one warning per finger.
 
         Residue below ``POSITION_EPSILON_RAD`` is clamped silently; anything
         larger is clamped *and* logged, so a genuine out-of-range command
@@ -340,69 +354,73 @@ class WebotsBackend(RobotBackend):
         motor.setPosition(value)
 
     def _from_backend_format(self, values: np.ndarray) -> np.ndarray:
-        """Convert Webots-relative positions to absolute radians."""
+        """Webots sensors give absolute radians."""
         return values
 
     def connect(self) -> None:
-        """Initialize Webots robot and motors."""
+        """Take over the simulated robot. Does nothing if that was done already.
+
+        A second object in the same program, or one made after the program's
+        own ``controller.Robot()``, shares that robot: Webots allows only one.
+        """
+        if self._robot is not None:
+            return
         try:
             from controller import Robot
         except ImportError:
             raise ImportError(
-                "Webots controller module not found. "
-                "This backend must be used from within a Webots controller script."
-            )
+                "Webots controller module not found. This program has to be "
+                "started by Webots, as the controller of the robot."
+            ) from None
 
-        self._robot = Robot()
-        self._timestep = int(self._robot.getBasicTimeStep())
-
-        # Initialize all motors (only once)
-        if len(self._motors) == 0:
-            self._motors = {}
-            
-            for joint_name, motor_name in JOINT_TO_WEBOTS_MOTOR.items():
-                motor = self._robot.getDevice(motor_name)
-                if motor is not None:
-                    self._motors[joint_name] = motor
-
-                    # Enable once, forever. Readout will be available at each timestep.
-                    sensor = motor.getPositionSensor()
-                    if sensor is not None:
-                        sensor.enable(self._timestep)
-        
-        # Initialize proximal finger motors (only once)
-        if len(self._proximal_motors) == 0:
-            self._proximal_motors = {}
-            for joint_name, proximal_motor_name in FINGER_PROXIMAL_MOTORS.items():
-                motor = self._robot.getDevice(proximal_motor_name)
-                if motor is not None:
-                    self._proximal_motors[joint_name] = motor
-                    logger.debug(f"Initialized proximal motor: {joint_name} -> {proximal_motor_name}")
-                    sensor = motor.getPositionSensor()
-                    if sensor is not None:
-                        sensor.enable(self._timestep)
-                else:
-                    logger.warning(f"Proximal motor not found: {proximal_motor_name}")
-
-        # Read initial joint positions (base position at timepoint zero).
-        # Webots setPosition() targets are relative to this base, so we
-        # record the offsets before resetting to absolute zero.
-        self._read_home_offsets()
-
-        # Drive all motors to absolute zero, then clear offsets (since
-        # the joints are now at 0 rad and positions become absolute).
-        self._reset_to_zero()
-
-        # realistic_motion needs nothing from Webots here: the ramp runs in
-        # _ramp_step. Motor.setAcceleration is deliberately NOT used - it
-        # makes the joint overshoot its target (see _Ramp).
-        self._ramps = {}
-
+        robot = getattr(Robot, "created", None) or Robot()
+        shared = self._shared
+        first = shared is None or shared.robot is not robot
+        if first:
+            shared = WebotsBackend._shared = _Shared(robot)
+        shared.objects.add(self)
+        self._robot = robot
+        self._timestep = shared.timestep
+        self._motors, self._proximal_motors = shared.motors, shared.proximal_motors
+        self._ramps, self._velocity_set = shared.ramps, shared.velocity_set
+        if first:
+            self._find_motors(JOINT_TO_WEBOTS_MOTOR, self._motors)
+            self._find_motors(FINGER_PROXIMAL_MOTORS, self._proximal_motors)
+            self._reset_to_zero()
+            # realistic_motion needs nothing from Webots here: the ramp runs in
+            # _ramp_step. Motor.setAcceleration is deliberately NOT used - it
+            # makes the joint overshoot its target (see _Ramp).
         self._activate_safety()
 
-    def _all_motors(self):
-        yield from self._motors.values()
-        yield from self._proximal_motors.values()
+    def _find_motors(self, names: Dict[str, str], motors: Dict[str, Any]) -> None:
+        """Look up the joints' Webots motors and switch on their position sensors."""
+        for joint_name, motor_name in names.items():
+            motor = self._robot.getDevice(motor_name)
+            if motor is None:
+                logger.warning(
+                    "The simulated robot has no motor %r (joint %s). The world "
+                    "uses another robot than pib3's pib.proto, or an old copy.",
+                    motor_name, joint_name)
+                continue
+            motors[joint_name] = motor
+            sensor = motor.getPositionSensor()
+            if sensor is not None:
+                sensor.enable(self._timestep)
+
+    def _limits_for(self, name: str) -> Optional[Tuple[float, float]]:
+        """The joint's range, as far as the simulated motor can turn.
+
+        The wrists of the proto reach +-30 degrees, those of the robot
+        +-90. The percent scale stays that of the robot.
+        """
+        bounds = super()._limits_for(name)
+        motor = self._motors.get(name)
+        if bounds is None or motor is None:
+            return bounds
+        lo, hi = motor.getMinPosition(), motor.getMaxPosition()
+        if lo == hi:                                  # unlimited
+            return bounds
+        return max(bounds[0], lo), min(bounds[1], hi)
 
     def _set_motor_velocity(self, motor, speed_deg_s: Optional[float]) -> None:
         """Motor speed for position control; None = the proto's maximum."""
@@ -430,14 +448,14 @@ class WebotsBackend(RobotBackend):
         lo, hi = motor.getMinPosition(), motor.getMaxPosition()
         return min(max(value, lo), hi) if lo != hi else value
 
-    def _ramp_to(self, name: str, webots_pos: float, speed_deg_s: Optional[float]) -> None:
+    def _ramp_to(self, name: str, position: float, speed_deg_s: Optional[float]) -> None:
         """Give a joint a new target; the ramp moves it there step by step."""
         motor = self._motors[name]
-        target = self._clamp_to_motor(motor, webots_pos)
-        if abs(target - webots_pos) > self.POSITION_EPSILON_RAD:
+        target = self._clamp_to_motor(motor, position)
+        if abs(target - position) > self.POSITION_EPSILON_RAD:
             logger.warning(
                 "Target %.4f rad for %s is outside [%.4f, %.4f]; clamped to %.4f.",
-                webots_pos, name, motor.getMinPosition(), motor.getMaxPosition(), target)
+                position, name, motor.getMinPosition(), motor.getMaxPosition(), target)
         speed = speed_deg_s if speed_deg_s else self.DEFAULT_SPEED
         vmax = math.radians(speed)
         motor_max = motor.getMaxVelocity()
@@ -558,7 +576,8 @@ class WebotsBackend(RobotBackend):
             return
         self._pending_halt = False
         # The stop freezes at once, as on the robot: no profile, no braking.
-        ramping, self._ramps = bool(self._ramps), {}
+        ramping = bool(self._ramps)
+        self._ramps.clear()
         for name, motor in self._motors.items():
             sensor = motor.getPositionSensor()
             if sensor is None:
@@ -574,6 +593,13 @@ class WebotsBackend(RobotBackend):
     def _apply_pending_halt(self) -> None:
         if self._pending_halt:
             self._halt_motion()
+
+    def _broadcast_stop(self, reason: str) -> None:
+        """Latch the program's other objects for this robot, too."""
+        if self._shared is not None and self._shared.robot is self._robot:
+            for other in list(self._shared.objects):
+                if other is not self:
+                    other._trigger_stop(reason, broadcast=False, freeze=False)
 
     # --- emergency-stop keys via Webots' keyboard ----------------------
 
@@ -635,86 +661,38 @@ class WebotsBackend(RobotBackend):
                 self.stop(reason=f"{describe_keys([name])} key")
                 return
 
-    def _read_home_offsets(self) -> None:
-        """Read and store each joint's initial position as its home offset.
-
-        Must be called after sensors are enabled and before _reset_to_zero().
-        The offsets represent the base position at simulation timepoint zero.
-        """
-        # Step once so sensors produce valid readings
-        self._robot.step(self._timestep)
-
-        self._home_offsets = {}
-        for name, motor in self._motors.items():
-            sensor = motor.getPositionSensor()
-            if sensor is not None:
-                pos = sensor.getValue()
-                self._home_offsets[name] = pos
-                if abs(pos) > 0.01:
-                    logger.info(
-                        f"Joint {name} initial offset: {pos:.4f} rad "
-                        f"({pos * 180 / np.pi:.1f} deg)"
-                    )
-            else:
-                self._home_offsets[name] = 0.0
-
     def _reset_to_zero(self) -> None:
-        """Reset all motors to absolute zero and wait for convergence.
+        """Bring every joint to the proto's zero and wait until it is there.
 
-        Uses the stored home offsets to command the correct Webots-relative
-        position that drives each joint to absolute 0 rad.  After convergence
-        the offsets are cleared (set to 0.0) so that subsequent commands are
-        in absolute coordinates.
+        It is there already, except in a world that was saved after the robot
+        had moved: Webots saves the joint angles, too.
         """
-        # Log non-zero starting positions
-        for name, offset in self._home_offsets.items():
-            if abs(offset) > 0.01:
-                logger.warning(
-                    f"Joint {name} starts at {offset:.4f} rad "
-                    f"({offset * 180 / np.pi:.1f} deg) — resetting to zero"
-                )
-
-        # Command all motors to absolute zero.
-        # Webots target = absolute_target - home_offset = 0.0 - offset = -offset
-        for name, motor in self._motors.items():
-            offset = self._home_offsets.get(name, 0.0)
-            self._set_motor_position(motor, -offset, name)
-        for name, motor in self._proximal_motors.items():
-            self._set_motor_position(motor, 0.0, name)
-
-        # Step simulation until all motors converge (or timeout)
-        tolerance = 0.01  # radians
-        max_steps = int(5000 / self._timestep)  # 5 seconds max
-
-        for _ in range(max_steps):
-            self._robot.step(self._timestep)
-
-            all_at_zero = True
-            for name, motor in self._motors.items():
-                sensor = motor.getPositionSensor()
-                if sensor is not None:
-                    # The sensor reads Webots-relative position;
-                    # absolute = reading + home_offset.
-                    offset = self._home_offsets.get(name, 0.0)
-                    absolute_pos = sensor.getValue() + offset
-                    if abs(absolute_pos) > tolerance:
-                        all_at_zero = False
-                        break
-
-            if all_at_zero:
-                logger.info("All motors reached zero position.")
-                # Offsets are now consumed — joints are at absolute 0,
-                # so future commands need no offset adjustment.
-                self._home_offsets = {name: 0.0 for name in self._home_offsets}
+        self._robot.step(self._timestep)               # the sensors need a step
+        zero = 0.01                                    # radians
+        away = [name for name in self._motors if abs(self._sensor_value(name) or 0.0) > zero]
+        if away:
+            logger.warning(
+                "This world was saved with moved joints (%s). pib3 moves them to "
+                "zero first.", ", ".join(away))
+        for name in self._motors:
+            for motor in self._joint_motors(name):
+                self._set_motor_position(motor, 0.0, name)
+        for _ in range(self._steps_for(5.0)):
+            if self._robot.step(self._timestep) == -1:
                 return
-
+            if all(abs(self._sensor_value(name) or 0.0) <= zero for name in self._motors):
+                return
         logger.warning("Timeout waiting for motors to reach zero position.")
-        # Clear offsets even on timeout so the system remains usable
-        self._home_offsets = {name: 0.0 for name in self._home_offsets}
 
     def disconnect(self) -> None:
-        """Release the emergency-stop hooks; the simulator owns the robot."""
-        self._deactivate_safety()
+        """Finish speaking and release the emergency-stop hooks.
+
+        The robot itself stays: the simulator owns it.
+        """
+        try:
+            self._finish_audio()
+        finally:
+            self._deactivate_safety()
 
     @property
     def is_connected(self) -> bool:
@@ -730,26 +708,25 @@ class WebotsBackend(RobotBackend):
         """Print a snapshot of everything that usually goes wrong, and return it.
 
         Built for a classroom: when something "just doesn't work", drop
-        ``sim.diagnose()`` into the controller and read eight lines instead of
+        ``sim.diagnose()`` into the controller and read a few lines instead of
         guessing. It never raises and never changes the simulation.
 
-        Example:
+        Examples:
             >>> with pib3.Webots() as sim:
             ...     sim.diagnose()
         """
-        lines = ["", "=" * 70, "pib3 diagnose — simulated robot", "=" * 70]
+        report = Report("pib3 diagnose — simulated robot")
+        row = report.row
 
-        def row(label, value, fix=""):
-            lines.append(f"  {label:<26} {value}")
-            if fix:
-                lines.append(f"  {'':<26} -> {fix}")
-
-        row("connected", self.is_connected)
+        row("connected", self.is_connected,
+            "" if self.is_connected else "sim.connect(), or: with pib3.Webots() as sim:")
         row("time step", f"{self._timestep} ms" if self._timestep else "unknown")
         row("simulation time",
             f"{self._robot.getTime():.2f} s" if self.is_connected else "n/a",
             "0.00 s means you never called sim.step() — nothing can change"
             if self.is_connected and self._robot.getTime() <= 0 else "")
+        row("emergency stop", f"ACTIVE ({self.stop_reason})" if self.stopped else "not active",
+            "sim.resume() to continue on purpose" if self.stopped else "")
 
         cam = self._camera_subsystem
         if cam is None:
@@ -774,7 +751,7 @@ class WebotsBackend(RobotBackend):
         else:
             row("ai model", ai.model)
             try:
-                n = len(ai.get_detections(latest_only=True))
+                n: object = len(ai.get_detections(latest_only=True))
             except Exception as exc:                       # never break diagnose
                 n = f"error: {exc}"
             row("detections right now", n,
@@ -784,11 +761,7 @@ class WebotsBackend(RobotBackend):
         row("blocking motor calls", self._blocking_calls,
             "high counts in a loop stall the simulation — use async_=True"
             if self._blocking_calls >= self.BLOCKING_CALL_LIMIT else "")
-        lines += ["=" * 70, ""]
-
-        text = "\n".join(lines)
-        print(text)
-        return text
+        return report.show()
 
     def step(self, duration_ms: Optional[int] = None) -> bool:
         """
@@ -809,19 +782,36 @@ class WebotsBackend(RobotBackend):
             terminate (window closed, simulation reset) — use it as the loop
             condition.
 
-        Example:
+        Examples:
             >>> with pib3.Webots() as sim:
             ...     while sim.step():
             ...         for det in sim.ai.get_detections():
             ...             sim.set_joint(Joint.TURN_HEAD, ..., async_=True)
         """
-        if not self.is_connected:
-            return False
+        self._ensure_connected("sim.step()")
         self._apply_pending_halt()
         ms = int(duration_ms if duration_ms is not None else self._timestep)
         alive = self._step_sim(ms) != -1
         self._poll_estop_keys()
         return alive
+
+    def sleep(self, seconds: float) -> bool:
+        """Let ``seconds`` of simulated time pass; see :meth:`RobotBackend.sleep`."""
+        seconds = _check_number("seconds", seconds)
+        self._ensure_connected("sim.sleep()")
+        stopped_before = self._stopped
+        # Half a time step early is as close as whole steps can get.
+        end = self._clock() + seconds - self._timestep / 2000.0
+        while self._clock() < end:
+            if self._stopped and not stopped_before:
+                self._apply_pending_halt()
+                return False
+            if not self.step():
+                return False
+        return not self._stopped
+
+    def _clock(self) -> float:
+        return self._robot.getTime()
 
     # Default timeout for waiting for motor stabilization (seconds)
     DEFAULT_GET_JOINTS_TIMEOUT = 5.0
@@ -831,60 +821,8 @@ class WebotsBackend(RobotBackend):
         motor_name: str,
         timeout: Optional[float] = None,
     ) -> Optional[float]:
-        """
-        Get current position of a single joint in absolute radians.
-
-        Reads the Webots-relative sensor value and adds the home offset
-        to return the absolute position.
-
-        For finger joints, only the distal motor sensor is read.  The real
-        robot uses a single motor with a construction train that bends both
-        proximal and distal joints equally, so they always have the same
-        angle.  Webots mirrors this by always commanding both joints to the
-        same value (see ``_set_joints_impl``), making the distal reading
-        sufficient.
-
-        Args:
-            motor_name: Name of motor (e.g., "elbow_left").
-            timeout: Max time to wait for motor to stabilize (seconds).
-                    If None, uses DEFAULT_GET_JOINTS_TIMEOUT (5.0s).
-                    ``0`` reads the sensor at once without stepping, the way
-                    the real robot answers: use it inside control loops.
-
-        Returns:
-            Current position in absolute radians, or None if unavailable.
-        """
-        if not self.is_connected:
-            return None
-
-        if motor_name in self._motors:
-            motor = self._motors[motor_name]
-            sensor = motor.getPositionSensor()
-            if sensor is not None:
-                if timeout is None:
-                    timeout = self.DEFAULT_GET_JOINTS_TIMEOUT
-                offset = self._home_offsets.get(motor_name, 0.0)
-                if timeout <= 0:
-                    return sensor.getValue() + offset
-                webots_pos_old = sensor.getValue()
-                for _ in range(self._steps_for(timeout)):   # simulated time
-                    if self._step_sim() == -1:
-                        break
-                    self._poll_estop_keys()
-                    webots_pos = sensor.getValue()
-                    # Check if motor has stabilized (same reading twice)
-                    if abs(webots_pos - webots_pos_old) < 0.0001:
-                        return webots_pos + offset
-                    else:
-                        webots_pos_old = webots_pos
-                # Timed out without two identical consecutive reads. In
-                # simulation the sensor is always readable and motion is
-                # expected to complete, so return the latest reading rather
-                # than None (matches _get_joints_radians on timeout).
-                return webots_pos_old + offset
-            return None
-
-        return None
+        """Current position of a single joint in radians, see :meth:`_get_joints_radians`."""
+        return self._get_joints_radians([motor_name], timeout).get(motor_name)
 
     def _get_joints_radians(
         self,
@@ -894,92 +832,45 @@ class WebotsBackend(RobotBackend):
         """
         Get current positions of multiple joints in radians.
 
-        Reads all requested joints simultaneously after waiting for the
-        simulation to stabilize. This avoids the inconsistency of reading
-        joints sequentially (where each read advances the simulation,
-        potentially moving joints that were already read).
+        Lets the simulation run until none of them moves any more, then
+        returns the positions of the same moment.
+
+        For a finger, the sensor of the outer segment counts. The real robot
+        bends both segments with one motor; here both always get the same
+        target (see ``_set_joints_impl``).
 
         Args:
             motor_names: List of motor names to query. If None, returns all
                         available joints.
-            timeout: Max time to wait for all motors to stabilize (seconds).
-                    If None, uses DEFAULT_GET_JOINTS_TIMEOUT (5.0s).
+            timeout: Max simulated time to wait for the joints to rest
+                    (seconds). None uses DEFAULT_GET_JOINTS_TIMEOUT (5.0s).
+                    ``0`` reads the sensors at once without stepping, the way
+                    the real robot answers: use it inside control loops.
 
         Returns:
             Dict mapping motor names to positions in radians.
         """
-        if not self.is_connected:
-            return {}
-
         if timeout is None:
             timeout = self.DEFAULT_GET_JOINTS_TIMEOUT
+        names = [n for n in (self._motors if motor_names is None else motor_names)
+                 if n in self._motors and self._motors[n].getPositionSensor() is not None]
 
-        names_to_query = motor_names if motor_names is not None else list(self._motors.keys())
-
-        # Filter to names that have valid motors and sensors
-        valid_names = []
-        for name in names_to_query:
-            if name in self._motors:
-                sensor = self._motors[name].getPositionSensor()
-                if sensor is not None:
-                    valid_names.append(name)
-
-        if not valid_names:
-            return {}
-
-        if timeout <= 0:
-            # Instant read, as on the real robot (no stepping, no waiting).
-            return {
-                name: self._motors[name].getPositionSensor().getValue()
-                + self._home_offsets.get(name, 0.0)
-                for name in valid_names
-            }
-
-        # Require several consecutive stable reads before accepting the
-        # value — a single stable step can be a velocity zero-crossing mid
-        # motion and give a false positive.
-        required_stable = self.STABILITY_CONSECUTIVE_READS
-        stable_threshold = self.STABILITY_THRESHOLD_RAD
-
-        prev_readings: Dict[str, float] = {}
-        for name in valid_names:
-            sensor = self._motors[name].getPositionSensor()
-            prev_readings[name] = sensor.getValue()
-
-        stable_count = 0
-        for _ in range(self._steps_for(timeout)):   # simulated time
+        now = {name: self._sensor_value(name) for name in names}
+        if timeout <= 0 or not names:
+            return now
+        # Several consecutive reads: a single one that does not change can be
+        # the turning point of a joint that is still moving.
+        resting = 0
+        for _ in range(self._steps_for(timeout)):
             if self._step_sim() == -1:
                 break
             self._poll_estop_keys()
-
-            all_stable = True
-            current_readings: Dict[str, float] = {}
-            for name in valid_names:
-                sensor = self._motors[name].getPositionSensor()
-                val = sensor.getValue()
-                current_readings[name] = val
-                if abs(val - prev_readings.get(name, float('inf'))) >= stable_threshold:
-                    all_stable = False
-
-            if all_stable:
-                stable_count += 1
-                if stable_count >= required_stable:
-                    result = {}
-                    for name in valid_names:
-                        offset = self._home_offsets.get(name, 0.0)
-                        result[name] = current_readings[name] + offset
-                    return result
-            else:
-                stable_count = 0
-
-            prev_readings = current_readings
-
-        # Timeout — return best readings we have
-        result = {}
-        for name in valid_names:
-            offset = self._home_offsets.get(name, 0.0)
-            result[name] = prev_readings[name] + offset
-        return result
+            before, now = now, {name: self._sensor_value(name) for name in names}
+            still = all(abs(now[n] - before[n]) < self.STABILITY_THRESHOLD_RAD for n in names)
+            resting = resting + 1 if still else 0
+            if resting >= self.STABILITY_CONSECUTIVE_READS:
+                break
+        return now
 
     def _set_joints_impl(
         self,
@@ -988,9 +879,8 @@ class WebotsBackend(RobotBackend):
     ) -> bool:
         """Set joint positions in absolute radians.
 
-        Converts absolute radians to Webots-relative positions by subtracting
-        each joint's home offset.  For finger joints, both proximal and distal
-        motors are set to the same position for coupled movement.
+        For finger joints, both proximal and distal motors are set to the
+        same position for coupled movement.
 
         Args:
             positions_radians: Dict mapping motor names to positions in radians.
@@ -1003,29 +893,24 @@ class WebotsBackend(RobotBackend):
             return False
         self._apply_pending_halt()
         speed = velocity_centideg / 100.0 if velocity_centideg is not None else None
-
-        for joint_name, position in positions_radians.items():
-            if joint_name in self._motors:
-                offset = self._home_offsets.get(joint_name, 0.0)
-                webots_pos = position - offset
-                logger.debug(f"Setting {joint_name} to {position:.4f} rad absolute "
-                             f"(webots={webots_pos:.4f}, offset={offset:.4f})")
-                if self.realistic_motion:
-                    self._ramp_to(joint_name, webots_pos, speed)
-                    continue
-                motor = self._motors[joint_name]
-                self._set_motor_velocity(motor, speed)
-                self._set_motor_position(motor, webots_pos, joint_name)
-
-                if joint_name in self._proximal_motors:
-                    proximal = self._proximal_motors[joint_name]
-                    self._set_motor_velocity(proximal, speed)
-                    self._set_motor_position(proximal, webots_pos, joint_name)
+        for name, position in positions_radians.items():
+            if name in self._motors:
+                self._send_target(name, position, speed)
 
         # Step simulation once to initiate movement
         self._step_sim()
         self._poll_estop_keys()
         return True
+
+    def _send_target(self, name: str, position: float, speed: Optional[float]) -> None:
+        """A new target (radians) for a joint, at ``speed`` deg/s."""
+        logger.debug("Setting %s to %.4f rad", name, position)
+        if self.realistic_motion:
+            self._ramp_to(name, position, speed)
+            return
+        for motor in self._joint_motors(name):
+            self._set_motor_velocity(motor, speed)
+            self._set_motor_position(motor, position, name)
 
     def _verify_positions(
         self,
@@ -1037,97 +922,44 @@ class WebotsBackend(RobotBackend):
         """
         Verify joints reached target positions by stepping the simulation.
 
-        Overrides base class to continuously step Webots simulation until
-        motors reach their targets, providing blocking behavior that matches
-        the real robot API.
-
         Args:
             target_positions: Dict of target positions (in specified unit).
             unit: Unit of the target positions ("percent", "deg", or "rad").
-            timeout: Max time to wait (seconds).
+            timeout: Max simulated time to wait (seconds): a laptop that
+                simulates slower than real time must not give up while the
+                joint is still on its way.
             tolerance: Acceptable error (in same unit).
 
         Returns:
             True if all joints are within tolerance.
         """
-        import math
+        targets = {name: self._to_radians(name, position, unit)
+                   for name, position in target_positions.items() if name in self._motors}
+        # The same percentage is another angle for each joint.
+        tolerances = {name: abs(self._to_radians(name, tolerance, unit)
+                                - self._to_radians(name, 0.0, unit)) for name in targets}
 
-        # Convert targets and per-joint tolerance to radians for comparison.
-        # In percent mode, 1% means different absolute angles for each joint
-        # (joints have different calibrated ranges), so tolerance must be
-        # computed per joint using the same linear map as _percent_to_radians.
-        targets_rad: Dict[str, float] = {}
-        tolerances_rad: Dict[str, float] = {}
+        def arrived(name: str) -> bool:
+            here = self._sensor_value(name)
+            # Inside the tolerance on the way THROUGH the target is not
+            # arrived: the joint brakes beyond it and comes back.
+            return here is None or (abs(here - targets[name]) <= tolerances[name]
+                                    and self._ramp_arrived(name))
 
-        if unit == "percent":
-            for name, pos in target_positions.items():
-                targets_rad[name] = self._percent_to_radians(name, pos)
-                # 1% of the joint's calibrated range, applied symmetrically.
-                span_rad = abs(
-                    self._percent_to_radians(name, 100.0)
-                    - self._percent_to_radians(name, 0.0)
-                )
-                tolerances_rad[name] = tolerance * 0.01 * span_rad
-        elif unit == "deg":
-            tol_rad = math.radians(tolerance)
-            for name, pos in target_positions.items():
-                targets_rad[name] = math.radians(pos)
-                tolerances_rad[name] = tol_rad
-        else:  # rad
-            for name, pos in target_positions.items():
-                targets_rad[name] = pos
-                tolerances_rad[name] = tolerance
-
-        # Simulated time: a laptop that simulates slower than real time must
-        # not give up while the joint is still on its way.
-        max_steps = self._steps_for(timeout)
-        required_stable = self.VERIFY_CONSECUTIVE_READS
+        # Look only after a step: the joint must get the chance to move, even
+        # if it was within the tolerance before.
         stable_count = 0
-
-        # Always step at least once before accepting a result — otherwise a
-        # request that is already within tolerance of the current (pre-move)
-        # position would return True before the motor had a chance to act.
-        stepped = False
-
-        for _ in range(max_steps):
+        for _ in range(self._steps_for(timeout)):
             if self._stopped:
                 self._apply_pending_halt()
                 return False
-            # Step simulation to let motors move (and register the new target)
             if self._step_sim() == -1:
                 return False
-            stepped = True
             self._poll_estop_keys()
-
-            # Check if all joints are within per-joint tolerance
-            all_within_tolerance = True
-            for joint_name, target_rad in targets_rad.items():
-                if joint_name not in self._motors:
-                    continue
-
-                motor = self._motors[joint_name]
-                sensor = motor.getPositionSensor()
-                if sensor is None:
-                    continue
-
-                offset = self._home_offsets.get(joint_name, 0.0)
-                current_pos = sensor.getValue() + offset
-                error = abs(current_pos - target_rad)
-
-                # Inside the tolerance on the way THROUGH the target is not
-                # arrived: the joint brakes beyond it and comes back.
-                if error > tolerances_rad[joint_name] or not self._ramp_arrived(joint_name):
-                    all_within_tolerance = False
-                    break
-
-            if all_within_tolerance:
-                stable_count += 1
-                if stable_count >= required_stable:
-                    return True
-            else:
-                stable_count = 0
-
-        return stepped and stable_count >= required_stable
+            stable_count = stable_count + 1 if all(map(arrived, targets)) else 0
+            if stable_count >= self.VERIFY_CONSECUTIVE_READS:
+                return True
+        return False
 
     def _execute_waypoints(
         self,
@@ -1136,56 +968,40 @@ class WebotsBackend(RobotBackend):
         rate_hz: float,
         progress_callback: Optional[Callable[[int, int], None]],
     ) -> bool:
-        """Execute waypoints in Webots.
+        """Execute waypoints in Webots, at ``rate_hz`` in simulated time.
 
-        Waypoints are in absolute radians.  Each position is converted to
-        Webots-relative by subtracting the joint's home offset.
+        The simulation runs in time steps (32 ms in pib3's world). Each step
+        gets the waypoint that is due then, so the playback takes as long as
+        on the robot, whatever the rate. Waypoints are in absolute radians.
         """
-        if not self.is_connected:
-            return False
-
-        # Build index mapping
-        joint_indices = {}
-        for i, name in enumerate(joint_names):
-            if name in self._motors:
-                joint_indices[name] = i
-
-        # Whole multiples of the basic time step: the simulation advances in those anyway.
-        step_ms = max(1, round(1000.0 / rate_hz / self._timestep)) * self._timestep
+        columns = {name: i for i, name in enumerate(joint_names) if name in self._motors}
         total = len(waypoints)
-        speed = self.default_speed
-        if not self.realistic_motion:
-            for name in joint_indices:
-                self._set_motor_velocity(self._motors[name], speed)
-                if name in self._proximal_motors:
-                    self._set_motor_velocity(self._proximal_motors[name], speed)
-
-        for i, point in enumerate(waypoints):
+        step = self._timestep / 1000.0
+        steps = max(1, round(total / rate_hz / step))
+        sent = 0
+        for i in range(steps):
             if self._stopped:
                 self._apply_pending_halt()
-                logger.warning(f"Trajectory aborted at waypoint {i}/{total} (emergency stop)")
+                logger.warning(f"Trajectory aborted at waypoint {sent}/{total} (emergency stop)")
                 return False
 
-            for name, idx in joint_indices.items():
-                position = point[idx]
-                offset = self._home_offsets.get(name, 0.0)
-                webots_pos = position - offset
-                if self.realistic_motion:
-                    # Each waypoint is a new target for the servo's ramp,
-                    # as each is a new position command on the robot.
-                    self._ramp_to(name, webots_pos, speed)
-                    continue
-                self._set_motor_position(self._motors[name], webots_pos, name)
+            due = min(total, int(i * step * rate_hz + 1e-6) + 1)
+            if i == steps - 1:
+                due = total
+            if due > sent:
+                # A new target for the servo's ramp, as each waypoint is a
+                # new position command on the robot.
+                for name, column in columns.items():
+                    self._send_target(name, waypoints[due - 1][column], self.default_speed)
 
-                if name in self._proximal_motors:
-                    self._set_motor_position(self._proximal_motors[name], webots_pos, name)
-
-            if self._step_sim(step_ms) == -1:
+            if self._step_sim() == -1:
                 return False
             self._poll_estop_keys()
 
-            if progress_callback:
-                progress_callback(i + 1, total)
+            while sent < due:
+                sent += 1
+                if progress_callback:
+                    progress_callback(sent, total)
 
         return True
 
@@ -1199,3 +1015,20 @@ class WebotsBackend(RobotBackend):
         avoiding duplicate playback in simulation.
         """
         return True
+
+    def _wait_for(self, event: threading.Event) -> None:
+        """Let the simulation go on while pib speaks or plays a sound.
+
+        On the robot a move goes on meanwhile. Webots' controller functions
+        work on the main thread only; other threads just wait.
+        """
+        if self._robot is None or threading.current_thread() is not threading.main_thread():
+            wait(event)
+            return
+        real, simulated = time.monotonic(), self._clock()
+        while not event.is_set():
+            ahead = (self._clock() - simulated) - (time.monotonic() - real)
+            if ahead > 0:                          # Webots runs faster than real time
+                event.wait(min(ahead, 0.1))
+            elif not self.step():
+                return

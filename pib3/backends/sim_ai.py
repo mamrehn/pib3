@@ -13,18 +13,18 @@ written against ``robot.ai`` runs unchanged against ``sim.ai``.
 
 The topologies match by construction, which is why this works at all:
 
-===================  ==============================  ========================
+===================  ==============================  ============================
 pib3 type            Convention                      Simulated with
-===================  ==============================  ========================
+===================  ==============================  ============================
 ``PoseKeypoints``    17 COCO keypoints               ultralytics ``*-pose``
-``HandLandmarks``    21 MediaPipe hand landmarks     ``mediapipe`` Hands
+``HandLandmarks``    21 MediaPipe hand landmarks     ``mediapipe`` HandLandmarker
 ``Detection``        box + class name                ultralytics detect/seg
-===================  ==============================  ========================
+===================  ==============================  ============================
 
 Both backends are optional dependencies, imported lazily::
 
     pip install ultralytics      # detection, pose, segmentation
-    pip install mediapipe        # hand landmarks
+    pip install mediapipe        # hand landmarks (model: 8 MB, downloaded once)
 
 The robot's other models (faces, emotion, head pose, QR codes) have no
 simulated equivalent; ``set_model`` says so and ``"recognition"`` (Webots
@@ -46,6 +46,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from .._download import CACHE_DIR, download
 from ..types import AIModel, resolve_model_name
 from .detection_messages import (
     COCO_KEYPOINT_NAMES,
@@ -296,6 +297,8 @@ class MediaPipeHands(SimInference):
     def __init__(self, max_hands: int = 2, min_confidence: float = 0.5):
         try:
             import mediapipe as mp
+            from mediapipe.tasks import python as tasks
+            from mediapipe.tasks.python import vision
         except ImportError as exc:
             raise ImportError(
                 "mediapipe is required for simulated hand landmarks. "
@@ -304,39 +307,45 @@ class MediaPipeHands(SimInference):
                 "on-device hand model instead.)"
             ) from exc
         self._mp = mp
-        self._hands = mp.solutions.hands.Hands(
-            static_image_mode=False,
-            max_num_hands=max_hands,
-            min_detection_confidence=min_confidence,
+        # The bytes, not the path: MediaPipe cannot open a path with umlauts
+        # on Windows.
+        model = Path(_hand_model_file()).read_bytes()
+        self._hands = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+            base_options=tasks.BaseOptions(model_asset_buffer=model),
+            running_mode=vision.RunningMode.VIDEO,       # follows a hand between images
+            num_hands=max_hands,
+            min_hand_detection_confidence=min_confidence,
+            min_hand_presence_confidence=min_confidence,
             min_tracking_confidence=min_confidence,
-        )
+        ))
+        self._time_ms = 0
 
     def infer(self, bgr: np.ndarray) -> List[dict]:
         height, width = bgr.shape[:2]
         # MediaPipe wants RGB; OpenCV/Webots give BGR.
-        rgb = bgr[:, :, ::-1]
-        result = self._hands.process(np.ascontiguousarray(rgb))
+        image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB,
+                               data=np.ascontiguousarray(bgr[:, :, ::-1]))
+        # Each image needs a later time than the one before.
+        self._time_ms = max(self._time_ms + 1, time.monotonic_ns() // 1_000_000)
+        result = self._hands.detect_for_video(image, self._time_ms)
 
-        landmark_sets = result.multi_hand_landmarks or []
-        handedness_list = result.multi_handedness or []
         detections = []
-        for i, landmarks in enumerate(landmark_sets):
+        for i, landmarks in enumerate(result.hand_landmarks):
             points = [
                 (name, lm.x * width, lm.y * height)
-                for name, lm in zip(HAND_KEYPOINT_NAMES, landmarks.landmark)
+                for name, lm in zip(HAND_KEYPOINT_NAMES, landmarks)
             ]
             xs = [x for _, x, _ in points]
             ys = [y for _, _, y in points]
             scalars = {}
             score = 1.0
-            if i < len(handedness_list):
-                top = handedness_list[i].classification[0]
-                # The robot's ``handedness`` is the probability of "right".
-                # NOTE: MediaPipe labels from the *image's* point of view, i.e.
-                # a non-mirrored camera reports the physical left hand as
-                # "Right". Kept as published so sim and robot agree; flip
-                # downstream if your world uses a mirrored view.
-                is_right = top.label.lower() == "right"
+            if i < len(result.handedness) and result.handedness[i]:
+                top = result.handedness[i][0]
+                # As the robot's ``handedness``: the probability that it is
+                # the person's right hand. (MediaPipe's old mp.solutions API
+                # had it the other way round, because it assumed a mirrored
+                # selfie image.)
+                is_right = top.category_name.lower() == "right"
                 scalars["handedness"] = top.score if is_right else 1.0 - top.score
                 score = float(top.score)
             scalars["landmark_score"] = score
@@ -354,6 +363,37 @@ class MediaPipeHands(SimInference):
             self._hands.close()
         except Exception:
             pass
+
+
+#: The hand model and where MediaPipe offers it.
+HAND_MODEL_FILE = "hand_landmarker.task"
+HAND_MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+                  f"hand_landmarker/float16/1/{HAND_MODEL_FILE}")
+
+
+def _hand_model_file() -> str:
+    """MediaPipe's hand model: a local copy, or downloaded once and kept.
+
+    Local copies are looked for like weights, see :func:`resolve_weights`.
+
+    Raises:
+        RuntimeError: if it is not there and cannot be downloaded.
+    """
+    found = resolve_weights(HAND_MODEL_FILE)
+    if os.path.isfile(found):
+        return found
+    kept = CACHE_DIR / "models" / HAND_MODEL_FILE
+    if not kept.exists():
+        logger.warning("Downloading MediaPipe's hand model (once, 8 MB).")
+        try:
+            download(HAND_MODEL_URL, kept)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(
+                f"The hand model is missing and cannot be downloaded ({exc}). Without "
+                f"internet, put {HAND_MODEL_FILE} next to your program; it is at "
+                f"{HAND_MODEL_URL}"
+            ) from exc
+    return str(kept)
 
 
 # ==================== FACTORY ====================
