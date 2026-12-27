@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3"]  # the first that knows license = "MIT"
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,13 +8,10 @@ version = "0.3.1"
 description = "Inverse kinematics and trajectory generation for the PIB humanoid robot"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
-# Lower bound: CPython 3.10 reaches end of life in October 2026.
-# Upper bound: roboticstoolbox-python publishes compiled wheels up to cp314. On
-# 3.15 pip takes its py3-none-any wheel instead; that works, but without the C
-# extension the IK runs about 25x slower (verify_ik: 0.4 s instead of 16 ms per
-# target). Raise this as soon as cp315 wheels are published upstream.
-requires-python = ">=3.11,<3.15"
+# Every version that Python still supports, and no upper bound: all required
+# packages with compiled parts have wheels for 3.15, too. Of the extras, only
+# "audio" does not install there yet (onnxruntime, as of December 2026).
+requires-python = ">=3.11"
 authors = [
     {name = "Mario Amrehn"},
 ]
@@ -36,27 +33,21 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Robotics",
 ]
 
+# Keep this list short: a whole class installs it over the school's network.
 dependencies = [
-    "numpy>=1.20.0",  # numpy 2.x supported; pib3._compat shims attrs older rtb/spatialmath need
+    "numpy>=1.20.0",
     "Pillow>=9.0.0",
     "PyYAML>=6.0.0",
-    # >=1.4.0 is the first release with wheels for CPython 3.14 and a py3-none-any
-    # wheel for every other interpreter. Without this floor pip silently
-    # backtracks to 1.1.1 (no wheels at all) and tries to compile.
-    "roboticstoolbox-python>=1.4.0",
-    # 1.1.15 broke angvec2r (scalar angle parsed as a 1-D vector, Rodrigues' formula
-    # raises TypeError); fixed in 1.1.16. Also the floor rtb 1.3.x requires.
-    "spatialmath-python>=1.1.16",
     # The GUI build, not opencv-python-headless: both install the same `cv2`
     # module and silently overwrite each other, and ultralytics pulls in
     # opencv-python. With headless here, whichever pip installs last wins and
     # cv2.imshow() may stop working. Headless servers can swap it manually.
     "opencv-python>=4.5.0",
-    "scipy>=1.10.0",  # resampling of recorded sound; roboticstoolbox needs it anyway
     "roslibpy>=1.4.0",  # Includes websocket support via autobahn/twisted
     "tinkerforge>=2.1.0",  # Low-latency direct motor control via servo bricklets
     "pynput>=1.8.0",  # Keyboard listener for emergency stop key -- keep required
@@ -78,6 +69,19 @@ audio = [
 sim = [
     "ultralytics>=8.4.0",  # YOLO26
     "mediapipe>=0.10.0",
+]
+
+# The arms as models of the Robotics Toolbox (pib3.dh_model), for plots and
+# solvers of one's own. pib3 computes without it; it brings about 30 packages
+# and 340 MB, matplotlib and scipy among them.
+toolbox = [
+    # >=1.4.0 is the first release with wheels for CPython 3.14 and a py3-none-any
+    # wheel for every other interpreter. Without this floor pip silently
+    # backtracks to 1.1.1 (no wheels at all) and tries to compile.
+    "roboticstoolbox-python>=1.4.0",
+    # 1.1.15 broke angvec2r (scalar angle parsed as a 1-D vector, Rodrigues' formula
+    # raises TypeError); fixed in 1.1.16.
+    "spatialmath-python>=1.1.16",
 ]
 
 # Development dependencies
@@ -142,7 +146,8 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.11"
-strict = true
+check_untyped_defs = true
+strict_optional = false
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

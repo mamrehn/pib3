@@ -364,7 +364,8 @@ def ui_language(environ: Optional[Dict[str, str]] = None,
         try:
             import ctypes
             # Primary language id 0x07 = German (de-DE, de-AT, de-CH, ...).
-            names.append("de" if (ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF) == 0x07 else "")
+            language = ctypes.windll.kernel32.GetUserDefaultUILanguage()  # type: ignore[attr-defined]
+            names.append("de" if (language & 0x3FF) == 0x07 else "")
         except Exception:
             pass
     for name in names:

@@ -31,7 +31,7 @@ def ensure_numpy2_compat() -> None:
     """
     if not hasattr(np, "disp"):
         # numpy < 2 exposed np.disp; roboticstoolbox calls it in a few paths.
-        np.disp = lambda x: print(x)
+        np.disp = lambda x: print(x)  # type: ignore[attr-defined]
 
     for removed, replacement in _REMOVED_ALIASES:
         if not hasattr(np, removed) and hasattr(np, replacement):
